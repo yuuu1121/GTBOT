@@ -69,6 +69,11 @@ class VelocityLoop(Node):
                               # 위치 추정을 날려버릴 수 있다. 상한은 실물 튜닝 노브 —
                               # 0.2 m는 v_max 0.2 m/s에서 1 s 상당.
                               ('est_hold_max_m', 0.2),
+                              # imu_yaw_sign(실기): IMU yaw·자이로 z 부호. 제어 프레임은 시뮬과
+                              # 같은 z-아래(NED)인데 madgwick(world_frame=enu)은 z-위라 회전
+                              # 방향이 반대다 — 실기 PWM 런치가 -1로 준다. 상수 오프셋은
+                              # k_yaw_off 추정기가 흡수하므로 부호만 맞추면 된다. 1 = 종전 동작.
+                              ('imu_yaw_sign', 1.0),
                               ('fallback_bearing', float('nan'))]:
             self.declare_parameter(name, default)
         p = lambda n: self.get_parameter(n).value
@@ -80,6 +85,7 @@ class VelocityLoop(Node):
         self.e_db, self.vref_tau = p('e_deadband'), p('vref_tau')
         self.est_hold_s, self.est_hold_max_m = p('est_hold_s'), p('est_hold_max_m')
         self.fallback_bearing = float(p('fallback_bearing'))
+        self.imu_sign = float(p('imu_yaw_sign'))
         # yaw_source='imu'(2026-08-10): 헤딩 피드백을 odometry가 아니라 로봇 자체
         # IMU(AHRS 절대 yaw)에서 받는다 — 실기 hwt9053과 동일 의미론(시뮬 IMU도
         # 절대 자세 발행, odom과 0.1° 일치 실측). 'odom'은 구 캠페인 호환 기본값.
@@ -209,11 +215,11 @@ class VelocityLoop(Node):
         from .mixer import cf_update
         t = self.now()
         q = msg.orientation
-        self.imu_yaw = yaw_of(q.x, q.y, q.z, q.w)   # AHRS 절대 yaw (yaw_source='imu' 피드백)
+        self.imu_yaw = self.imu_sign * yaw_of(q.x, q.y, q.z, q.w)   # AHRS 절대 yaw (yaw_source='imu' 피드백)
         self.t_imu = t
         if self.heading_mode != 'bearing':
             return
-        self.gyro_z = msg.angular_velocity.z
+        self.gyro_z = self.imu_sign * msg.angular_velocity.z
         if self.yaw_hat is None:
             # plate 마커 캠페인: 초기화를 yaw_meas가 아니라 odometry yaw로 한다(실물:
             # 컴퍼스/IMU 절대 헤딩). plate yaw는 mod-180이라 브리지의 베어링 접기가
@@ -226,7 +232,7 @@ class VelocityLoop(Node):
             return
         dt = max(0.0, min(t - self.t_cf, 0.1))
         self.t_cf = t
-        self.yaw_hat = cf_update(self.yaw_hat, msg.angular_velocity.z, dt,
+        self.yaw_hat = cf_update(self.yaw_hat, self.gyro_z, dt,
                                  self.yaw_meas, self.meas_valid, self.k_cf)
 
     def on_odom(self, msg):
