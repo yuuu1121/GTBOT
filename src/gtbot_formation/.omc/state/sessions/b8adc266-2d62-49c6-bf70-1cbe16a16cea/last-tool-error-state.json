@@ -1,0 +1,7 @@
+{
+  "tool_name": "Bash",
+  "tool_input_preview": "{\"command\":\"cd src/gtbot_formation && python3 -m pytest test/ -q 2>&1 | grep -E \\\"FAILED|Error\\\" | head -6\",\"description\":\"Identify failing tests\"}",
+  "error": "Exit code 1\n/bin/bash: line 1: cd: src/gtbot_formation: No such file or directory",
+  "timestamp": "2026-08-09T08:33:50.646Z",
+  "retry_count": 1
+}
