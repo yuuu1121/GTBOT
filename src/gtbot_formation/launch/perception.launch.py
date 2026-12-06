@@ -15,8 +15,12 @@ def generate_launch_description():
     dseed = ParameterValue(LaunchConfiguration('dropout_seed'), value_type=int)
     dmode = LaunchConfiguration('dropout_mode')
     pzero = ParameterValue(LaunchConfiguration('inc_phi_zero'), value_type=float)
+    imu_sign = ParameterValue(LaunchConfiguration('imu_yaw_sign'), value_type=float)
     return LaunchDescription([
+        DeclareLaunchArgument('imu_yaw_sign', default_value='1.0'),
         DeclareLaunchArgument('lidar_yaw_bias', default_value='0.0'),
+        DeclareLaunchArgument('solo', default_value='false'),
+        DeclareLaunchArgument('input_mode', default_value='boxes'),
         DeclareLaunchArgument('det_dropout', default_value='0.0'),
         # 반복 런이 같은 잡음 궤적을 반복하지 않도록 시드를 런마다 바꾼다
         DeclareLaunchArgument('dropout_seed', default_value='0'),
@@ -123,8 +127,8 @@ def generate_launch_description():
              # 아무것도 안 걸린다. 이제 실물 검출기(ouster_cluster)의 /ouster_cluster/boxes를
              # 소비한다 — 실기 hardware_platform.launch와 같은 구성이다.
              # intensity_min은 'points' 경로 전용이라 이 모드에서는 쓰이지 않는다.
-             parameters=[{'input_mode': 'boxes', 'intensity_min': 100.0,
-                          'lidar_yaw_bias': bias, 'det_dropout': dropout,
+             parameters=[{'input_mode': LaunchConfiguration('input_mode'), 'intensity_min': 100.0,
+                          'lidar_yaw_bias': bias, 'solo': ParameterValue(LaunchConfiguration('solo'), value_type=bool), 'imu_yaw_sign': imu_sign, 'det_dropout': dropout,
                           'dropout_seed': dseed, 'dropout_mode': dmode, 'inc_phi_zero': pzero,
                           'phi_log': LaunchConfiguration('phi_log')}]),
     ])

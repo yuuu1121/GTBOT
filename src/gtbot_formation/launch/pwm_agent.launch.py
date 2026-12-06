@@ -63,7 +63,7 @@ def generate_launch_description():
                                  'cascade_controller'),
                          # 헤딩은 velocity_loop 가 잡는다: 유지 OFF, angular.z 가 곧 N.
                          {'hold_enabled': False, 'manual_yaw_gain': 1.0}]),
-        Node(package='thruster_pwm_control', executable='thruster_bridge',
+        Node(package='gtbot_formation', executable='thruster_bridge',
              name='thruster_bridge', namespace=robot, output='screen'),
         Node(package='gtbot_formation', executable='velocity_loop', output='screen',
              parameters=[{'robot': robot, 'heading_mode': 'bearing',

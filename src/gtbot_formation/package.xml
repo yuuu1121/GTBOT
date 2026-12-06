@@ -10,6 +10,10 @@
   <depend>rclpy</depend>
   <depend>nav_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <exec_depend>thruster_pwm_control</exec_depend>
+  <exec_depend>hwt9053_driver</exec_depend>
+  <exec_depend>imu_filter_madgwick</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <test_depend>pytest</test_depend>

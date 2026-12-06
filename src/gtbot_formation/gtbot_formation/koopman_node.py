@@ -37,6 +37,12 @@ class KoopmanFormation(Node):
                      ('qp_lam', 0.0),       # analytic·model 1-step QP 의 λ; 0 = input_reg(1.0). MPC 와 이득을 맞춘 공정 비교용(λ=0.5 ≈ MPC H=2 이득)
                      ('qp_rho', 0.0),       # 1-step QP 에 MPC 와 같은 ΔU penalty: U = clip((c+ρU_prev)/(λ+ρ)). 매끈함을 맞춘 공정 비교용        # 예측 스텝 당 제어 틱 수(입력 ZOH). 3·H=3 이면 지평 0.45 s(sim/lifted.py fit_lifted)
                      ('mpc_cache_dir', os.path.expanduser('~/.cache/gtbot')),
+                     # soft_radius(실기, 0 = 끔 = 종전 동작): 자리에서 이 거리 안이면 지령을 거리 비례로 줄이고
+                     # 그만큼 낮은 이득 PD(-soft_kp·e - soft_kd·v)로 채운다. 원 지령은 상대속도 0.2 m/s 에 이미
+                     # 포화(속도 이득 >= 1.5 /s)하는데 실기 추력->속도 지연이 1.3 s(시뮬 0.5 s)라 이득x지연 ~ 2 로
+                     # 불안정 — ±0.4 m·주기 12 s 한계사이클 실측(2026-12-04). kp 0.1·kd 0.4 = 위상여유 약 30° 추정.
+                     # 세 값 모두 매 틱 읽으므로 `ros2 param set /koopman_formation soft_kp 0.15` 로 주행 중 조정된다.
+                     ('soft_radius', 0.0), ('soft_kp', 0.1), ('soft_kd', 0.4),
                      ('actuation_delay', 0.16), ('state_source', 'odometry'),
                      # 1.0 = 평활 무효(통과). round 6에서 rel_vel이 platform_perception의
                      # 트랙 KF 출력으로 바뀌어 여기서 또 EMA를 걸면 지연만 더한다.
@@ -309,6 +315,14 @@ class KoopmanFormation(Node):
                 self.finish_warmup()
         else:
             U = self.control(X)
+            r = self.get_parameter('soft_radius').value
+            if r > 0.0:
+                U = np.asarray(U, dtype=float).copy()
+                for i in range(3):
+                    g = min(1.0, float(np.linalg.norm(X[2 * i:2 * i + 2] - self.sc.targets[i])) / r)
+                    U[2 * i:2 * i + 2] = g * U[2 * i:2 * i + 2] - (1.0 - g) * (
+                        self.get_parameter('soft_kp').value * (X[2 * i:2 * i + 2] - self.sc.targets[i])
+                        + self.get_parameter('soft_kd').value * X[6 + 2 * i:8 + 2 * i])
         # I-2: 오염 전이는 다음 틱에도 재주입되지 않도록 여기서도 막는다. 161행의 prev=None은
         # 그 틱의 갱신만 막았고, 이 줄이 오염된 X로 prev를 다시 채워 다음 틱에 흘려보냈다.
         self.prev = (X, z2, U) if all(mask) else None

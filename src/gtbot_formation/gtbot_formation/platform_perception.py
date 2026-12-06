@@ -22,13 +22,24 @@ from rclpy.node import Node
 from sensor_msgs.msg import Imu
 from visualization_msgs.msg import MarkerArray
 from std_msgs.msg import Float64MultiArray
-from .mixer import yaw_of, wrap
+from .mixer import yaw_of, wrap, world_to_body
+from .relative_state import OFFSETS
 from .perception_core import (lidar_to_world, decode_wirebox, fold_heading,
                               kf_step, assign_tracks)
 
 ROBOTS = ['gtbot', 'gtbot2', 'gtbot3']
 
 SPAWN_REL = [(1.5, 0.0), (-0.75, 1.3), (-0.75, -1.3)]  # 스폰 상대 위치 — 트랙 초기값·재획득 앵커
+
+class _Tap:
+    """발행한 state_est 를 기억해 두는 래퍼 — 같은 값을 라이다 프레임으로 다시 내보내는 데 쓴다."""
+    def __init__(self, pub):
+        self.pub, self.last = pub, None
+
+    def publish(self, msg):
+        self.last = msg.data
+        self.pub.publish(msg)
+
 
 class PlatformPerception(Node):
     def __init__(self):
@@ -59,6 +70,13 @@ class PlatformPerception(Node):
                      # [rad]. 실기 장착·캘리브레이션에서 0.5~1°는 흔하고, 이 값은
                      # 모든 검출의 월드 변환에 공통으로 실려 로봇 3대에 같이 전파된다.
                      ('lidar_yaw_bias', 0.0),
+                     # imu_yaw_sign: 플랫폼 IMU yaw 가 z-아래 규약과 반대면 -1
+                     ('imu_yaw_sign', 1.0),
+                     # solo: 실물 1대 시험. 검출은 agent1 트랙에만 붙이고(번호가 바뀌지 않는다),
+                     # agent2·3 은 자기 목표 자리에 정지해 있는 가상 로봇으로 발행한다.
+                     ('solo', False),
+                     # step_yaw_offset(input_mode='step'): 스텝블록 yaw 0° 와 로봇 전방의 장착 각 [rad] — 캘리브레이션
+                     ('step_yaw_offset', 0.0),
                      # det_dropout: 프레임별 검출 누락 확률. 젖은 판·수면 반사·큰
                      # 입사각으로 재귀반사가 죽는 실기 현상의 대리. 검출 자체를 버리므로
                      # 하류(트랙 재획득·KF 외삽·valid)가 실제와 같은 경로로 반응한다.
@@ -82,6 +100,9 @@ class PlatformPerception(Node):
         self.z_off = p('z_water_offset')
         self.gate = p('track_gate')
         self.lidar_yaw_bias = float(p('lidar_yaw_bias'))
+        self.imu_yaw_sign = float(p('imu_yaw_sign'))
+        self.n_trk = 1 if p('solo') else 3
+        self.hold = False                               # solo 에서 한 번 잡은 뒤: 먼 검출로 건너뛰지 않음
         self.det_dropout = float(p('det_dropout'))
         self.drop_rng = np.random.default_rng(int(p('dropout_seed')))
         self.dropout_mode = str(p('dropout_mode'))
@@ -92,7 +113,7 @@ class PlatformPerception(Node):
             # yaw_p를 같이 남긴다 — origin은 이미 월드축 정렬이라, 점군 FLU 좌표로 재는
             # 쪽과 짝지으려면 R(+yaw_p)·(x,−y) 변환을 되돌릴 수 있어야 한다.
             self.phi_log.write('t,ox,oy,phi,kept,yaw_p,px,py,phi_robot\n')
-        self.yaw_p = 0.0
+        self.yaw_p = self.lidar_yaw_bias                 # IMU 가 안 와도 bias 는 적용(LiDAR 고정 기준)
         # 초기 트랙 = 스폰 상대 위치(로봇들은 편대 밖에서 출발 — Task 1 실측 반영)
         self.tracks = [np.array(o) for o in SPAWN_REL]
         self.kf_q, self.kf_r = p('kf_q'), p('kf_r')
@@ -111,19 +132,44 @@ class PlatformPerception(Node):
         self.input_mode = p('input_mode')
         self.intensity_min = float(p('intensity_min'))
         self.yaw_se_max = float(p('yaw_se_max'))
-        if self.input_mode == 'points':
+        if self.input_mode == 'step':
+            # 스텝블록 검출기(/step_block/agent_N/pose_kf)를 그대로 쓴다: 번호가 붙어 나오므로 연관이 필요 없고
+            # yaw 에 180° 모호성이 없다. 반사판 상자는 주변 반사체와 섞이고 실물 로봇에서 자주 끊긴다.
+            from geometry_msgs.msg import PoseWithCovarianceStamped
+            from rclpy.qos import qos_profile_sensor_data
+            self.step_yaw_offset = float(p('step_yaw_offset'))
+            self.step = [None] * 3                      # k -> (msg, 수신 시각)
+            for k in range(self.n_trk):
+                self.create_subscription(
+                    PoseWithCovarianceStamped, f'/step_block/agent_{k + 1}/pose_kf',
+                    lambda m, k=k: self.step.__setitem__(k, (m, self.get_clock().now().nanoseconds * 1e-9)),
+                    qos_profile_sensor_data)
+            self.create_timer(0.1, self.on_step)
+        elif self.input_mode == 'points':
             from sensor_msgs.msg import PointCloud2
             self.create_subscription(PointCloud2, '/ouster/points', self.on_points, 5)
         else:
             self.create_subscription(MarkerArray, '/ouster_cluster/boxes', self.on_boxes, 5)
-        self.pubs = [self.create_publisher(Float64MultiArray, f'/{r}/state_est', 10)
+        self.pubs = [_Tap(self.create_publisher(Float64MultiArray, f'/{r}/state_est', 10))
                      for r in ROBOTS]
+        self.pub_est = self.create_publisher(Float64MultiArray, '/formation/est_lidar', 1)
         self.pub_phi = self.create_publisher(Float64MultiArray, '/platform/det_phi', 10)
+        self.pub_slots = self.create_publisher(Float64MultiArray, '/formation/slots_lidar', 1)
+        self.create_timer(0.5, self.publish_slots)
+
+    def publish_slots(self):
+        # 편대 목표 자리(relative_state.OFFSETS)를 입력 클라우드 프레임(FLU) xy 로 — lidar_to_world 의
+        # 역변환. 표시용(gtbot_web)이며 제어에는 쓰이지 않는다.
+        out = []
+        for x, y in OFFSETS:
+            b = world_to_body(x, y, self.yaw_p)
+            out += [float(b[0]), float(-b[1])]
+        self.pub_slots.publish(Float64MultiArray(data=out))
 
     def on_imu(self, msg):
         q = msg.orientation
         # lidar_yaw_bias: 라이다-플랫폼 프레임 정합 오차(저하 시나리오 축 2). 0이면 무영향.
-        self.yaw_p = yaw_of(q.x, q.y, q.z, q.w) + self.lidar_yaw_bias
+        self.yaw_p = self.imu_yaw_sign * yaw_of(q.x, q.y, q.z, q.w) + self.lidar_yaw_bias
 
     def _det_from_flu(self, center_flu, line_yaw_flu, yaw_ok=True):
         """라이다 FLU (중심, 장축각) -> world (마커오프셋 보정 원점, 접힌 헤딩, 헤딩 신뢰)."""
@@ -135,6 +181,20 @@ class PlatformPerception(Node):
         c, s = np.cos(heading), np.sin(heading)
         origin = xy - np.array([[c, -s], [s, c]]) @ self.marker_offset
         return (origin, heading, yaw_ok)
+
+    def on_step(self):
+        t = self.get_clock().now().nanoseconds * 1e-9
+        out = [None] * 3
+        for k in range(self.n_trk):
+            if self.step[k] is None or t - self.step[k][1] > 0.5:
+                continue
+            ps = self.step[k][0].pose.pose
+            # pose_kf 는 base_link = os_lidar 를 z 로 180° 돌린 프레임(gtbot_web lidar_to_robot_180 과 같은 관계)
+            xy, _h = lidar_to_world(np.array([[-ps.position.x, -ps.position.y, 0.0]]), self.yaw_p, self.z_off)
+            q = ps.orientation
+            yaw_flu = yaw_of(q.x, q.y, q.z, q.w) + np.pi + self.step_yaw_offset
+            out[k] = (xy[0], wrap(self.yaw_p - yaw_flu), True)   # FLU y 미러: θ→−θ
+        self._publish(out, t)
 
     def on_boxes(self, msg):
         t = self.get_clock().now().nanoseconds * 1e-9
@@ -241,25 +301,31 @@ class PlatformPerception(Node):
                     if self.drop_rng.random() >= self.det_dropout]
         out = [None] * 3
         # 전역 최적 배정(탐욕 선점 기아 제거, round 12). 게이트 0.6은 그대로 강제된다.
-        asg = assign_tracks([d[0] for d in dets], self.tracks, self.gate)
+        asg = assign_tracks([d[0] for d in dets], self.tracks[:self.n_trk], self.gate) \
+            + [None] * (3 - self.n_trk)
         for k, j in enumerate(asg):
             if j is not None:
                 out[k] = dets[j]
         # 트랙별 재획득: 어떤 트랙이 track_reset초 연속 무효면 그 트랙만 되살린다. 미배정
         # 검출이 있으면 그쪽으로 앵커를 스냅하고(고착 해제의 근본), 없으면 스폰 규약으로.
         free = [j for j in range(len(dets)) if j not in asg]
-        for k in range(3):
+        self.hold = self.hold or (self.n_trk == 1 and out[0] is not None)
+        for k in range(self.n_trk):
             if out[k] is not None:
                 self.invalid_since[k] = None
                 continue
             if self.invalid_since[k] is None:
                 self.invalid_since[k] = t
             elif t - self.invalid_since[k] > self.track_reset:
-                if free:
-                    j = min(free, key=lambda q: np.linalg.norm(dets[q][0] - self.tracks[k]))
+                # shortcut: solo 는 잡은 뒤 2×gate 밖 검출(주변 반사체)로 안 넘어간다 — 그보다 멀리
+                # 놓친 로봇은 노드 재시작으로 다시 잡는다. 움직임으로 구분하게 되면 이 제한을 푼다.
+                near = [q for q in free if not self.hold
+                        or np.linalg.norm(dets[q][0] - self.tracks[k]) < 2 * self.gate]
+                if near:
+                    j = min(near, key=lambda q: np.linalg.norm(dets[q][0] - self.tracks[k]))
                     free.remove(j)
                     self.tracks[k] = dets[j][0]
-                else:
+                elif not self.hold:
                     self.tracks[k] = np.array(SPAWN_REL[k])
                 self.invalid_since[k] = None
         # 전 트랙이 동시에 5s 넘게 invalid면 스폰 상대위치로 리셋(드리프트로 트랙이
@@ -267,11 +333,19 @@ class PlatformPerception(Node):
         if all(o is None for o in out):
             if self.all_invalid_since is None:
                 self.all_invalid_since = t
-            elif t - self.all_invalid_since > 5.0:
+            elif t - self.all_invalid_since > 5.0 and not self.hold:
                 self.tracks = [np.array(o) for o in SPAWN_REL]
         else:
             self.all_invalid_since = None
+        self._publish(out, t)
+
+    def _publish(self, out, t):
         for k, pub in enumerate(self.pubs):
+            if k >= self.n_trk:                         # solo: 자리에 선 가상 로봇(플랫폼을 향함)
+                x, y = OFFSETS[k]
+                pub.publish(Float64MultiArray(
+                    data=[float(x), float(y), 0.0, 0.0, float(np.arctan2(-y, -x)), 1.0]))
+                continue
             if out[k] is None:
                 # 코스팅(2026-08-10): 짧은 검출 공백(<0.8 s)은 상수속도 KF 예측을
                 # 유효로 발행해 잇는다 — sim의 록킹 유도 프레임별 명멸(per-frame
@@ -314,6 +388,12 @@ class PlatformPerception(Node):
             pub.publish(Float64MultiArray(
                 data=[float(x[0]), float(x[1]), float(x[2]), float(x[3]),
                       float(self.yaw_ema[k]), 1.0]))
+        # 방금 발행한 state_est 위치를 입력 클라우드 프레임(FLU)으로: [x, y, valid] × 3. 표시용(gtbot_web).
+        est = []
+        for pub in self.pubs:
+            b = world_to_body(pub.last[0], pub.last[1], self.yaw_p)
+            est += [float(b[0]), float(-b[1]), float(pub.last[5])]
+        self.pub_est.publish(Float64MultiArray(data=est))
 
 def main():
     rclpy.init()

@@ -21,8 +21,11 @@ def _rot(offsets, deg):
     return [(c * x - s * y, s * x + c * y) for x, y in offsets]
 
 
-OFFSETS = _rot(_BASE_OFFSETS, FORMATION_ROT_DEG)
-FORMATION = {(0, 1): 1.5, (0, 2): 1.5, (1, 2): 1.5}
+# 편대 반경 노브(실기 시험용). 기본 0.866 = 종전 동작. 시나리오 게인(leader_standoff 등)은 0.866 에서
+# 튜닝됐고, 값을 바꾸면 리프팅 모델 캐시 키가 달라져 첫 기동에 재적합(Jetson 약 4분)이 돈다.
+_K = float(os.environ.get('GTBOT_FORMATION_RADIUS', '0.866')) / 0.866
+OFFSETS = _rot([(_K * x, _K * y) for x, y in _BASE_OFFSETS], FORMATION_ROT_DEG)
+FORMATION = {(0, 1): 1.5 * _K, (0, 2): 1.5 * _K, (1, 2): 1.5 * _K}
 
 def assemble(leader, followers):
     pL, vL = leader

@@ -100,6 +100,7 @@ class VelocityLoop(Node):
         if self.heading_mode == 'bearing':
             from .mixer import cf_update  # noqa: 사용은 on_imu에서
             self.k_yaw_off, self.est_vel_alpha = p('k_yaw_off'), p('est_vel_alpha')
+            self.t_off_bad = None
             self.yaw_off = None   # 초기화 포함 모든 갱신은 '스트릭 3 s + 준정지' 게이트 뒤
             #                       (on_est 참조) — 부트스트랩 원거리 표본(40~50° 오차 실측)
             #                       으로 초기화하면 로봇이 그만큼 돌아 검출이 죽고 45° 게이트가
@@ -209,6 +210,13 @@ class VelocityLoop(Node):
                     self.yaw_off = err
                 elif abs(wrap(err - self.yaw_off)) < np.radians(45):
                     self.yaw_off = wrap(self.yaw_off + self.k_yaw_off * wrap(err - self.yaw_off))
+                    self.t_off_bad = None
+                elif self.t_off_bad is None:
+                    self.t_off_bad = now
+                elif now - self.t_off_bad > 3.0:
+                    # 45° 넘는 어긋남이 3 s 지속 = 튄 값이 아니라 기준 프레임이 바뀐 것(플랫폼 재기동,
+                    # lidar_yaw_bias 변경). 다시 잡지 않으면 옛 오프셋에 잠겨 명령 반대로 달린다.
+                    self.yaw_off, self.t_off_bad = err, None
             self.t_est = now
 
     def on_imu(self, msg):
