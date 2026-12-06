@@ -1,0 +1,25 @@
+# colcon build artifacts (plain and per-machine variants: build_edge/, build.hero-x86-*/ ...)
+build/
+install/
+log/
+build_*/
+build.*/
+install_*/
+install.*/
+log_*/
+log.*/
+__pycache__/
+
+# agent state / research ledgers and bags (.omc holds tens of GB of bags), replay outputs
+.omc/
+.omx/
+replay_out/
+
+# sensor-generated metadata (written by ouster_ros at startup)
+*metadata*.json
+
+# local working notes
+prompt.txt
+
+# superpowers design scratch (spec/plan scaffolding)
+.sp/

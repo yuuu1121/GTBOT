@@ -1,0 +1,23 @@
+# rko_lio for the surface vessel: Ouster OS-0-128 + external HWT9053 IMU.
+# FAST-LIO2 was tried instead on 2026-12-03 and dropped: standing still it was no quieter
+# (2-4 mm std against 0.4 mm fresh / 3.4 mm after being moved here) and it diverged with tighter IMU noise.
+# Result: pose of base_link = the robot's frame (x forward, y left, z up) at the lidar's origin.
+base_frame: base_link
+lidar_topic: /ouster/points
+lidar_frame: os_lidar
+imu_topic: /imu/slam       # hwt9053 driver: 2 g removed and turned into the robot's axes (hwt9053_params.yaml)
+imu_frame: imu_slam
+# IMU axes = robot axes; the IMU sits 46 mm below the lidar origin
+extrinsic_imu2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.046]
+# the Ouster's lidar frame has +x towards its cable = the robot's back: 180 deg about z
+extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+odom_topic: /rko_lio/odom
+odom_frame: odom
+publish_local_map: false
+publish_deskewed_scan: false
+deskew: true
+voxel_size: 0.15       # stationary jitter measured 2026-12-03 right after start: 0.3 m -> 4 mm std, 0.15 m -> 0.3 mm, 0.10 m -> 0.2 mm (CPU 52/61/64 % of a core)
+max_range: 40.0
+min_range: 0.6         # the boat's own structure
+max_num_threads: 2
+initialization_phase: true   # estimate gravity/bias at start (keep still ~1 s)
