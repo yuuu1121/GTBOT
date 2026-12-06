@@ -5,7 +5,7 @@
 | 경로 | 역할 |
 |:--|:--|
 | `src/gtbot_formation` | `koopman_formation`(편대 제어), `platform_perception`, `pwm_platform.launch.py` |
-| `src/ouster_cluster` | 반사판 검출 (CUDA 없으면 CPU로 빌드) |
+| `src/gtbot_lidar_cluster/src/ouster_cluster` | 반사판 검출 (CUDA 없으면 CPU로 빌드) |
 | `sim/` | `koopman_formation`이 import하는 모델·최적화 코드. 워크스페이스 루트에 있어야 한다 |
 | `src/ouster-ros`, `config/ouster` | LiDAR 드라이버(서브모듈)와 설정 |
 | `src/thruster_pwm_control`, `hwt9053_driver`, `gtbot_gnss`, `serial_cmd*` | 수상선 구동·센서 |
