@@ -132,6 +132,8 @@ def chrony_status():
 
 ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 STOP_INT_S, STOP_TERM_S = 8.0, 3.0      # SIGINT, then SIGTERM after 8 s, then SIGKILL after 3 s more
+# The record button: every topic for some seconds into <workspace>/regression_cases (see record_case.py).
+RECORD_CMD = [os.path.join(os.path.dirname(os.path.realpath(__file__)), 'record_case.py')]
 
 
 def _die_with_parent():
@@ -227,6 +229,8 @@ class Hub:
         self.clients = set()
         self.last = {}          # key -> last frame, replayed to a browser that connects later
         self.procs = collections.OrderedDict()
+        # Not in self.procs: the "start all" and "stop all" buttons must not touch a recording.
+        self.recorder = Proc('record', '테스트케이스 녹화', RECORD_CMD, 'rosbag2_recorder')
         self.alive_nodes = set()            # written by the ROS thread once a second
         self.viewer_timeout_s = 3.0
         self.no_viewer_since = time.monotonic()
@@ -242,11 +246,27 @@ class Hub:
         if not self.clients and self.had_viewer and self.viewer_timeout_s > 0:
             left = max(0.0, self.viewer_timeout_s - (time.monotonic() - self.no_viewer_since))
         self._send_all('procs', json.dumps({'t': 'procs', 'timeout_s': self.viewer_timeout_s, 'stop_in_s': left,
+                                            'record': self.recorder.state(self.alive_nodes),
                                             'list': [p.state(self.alive_nodes) for p in self.procs.values()]}), False)
 
     def command(self, client, msg):
         """A request from a browser. Only the fixed programs in self.procs can be touched."""
         cmd, names = msg.get('cmd'), [msg.get('name')]
+        if cmd == 'record':
+            # record_case.py checks both values: it clamps the seconds and cuts the scene words down to
+            # letters, digits, Hangul and . _ - for the folder name. '--' keeps words that start with '-'
+            # from being read as its options.
+            if not self.recorder.running() and self.recorder.node_name in self.alive_nodes:
+                client.note('%s: 이미 다른 곳(터미널)에서 녹화 중입니다.' % self.recorder.label)
+            elif not self.recorder.running():
+                self.recorder.cmd = RECORD_CMD + ['--seconds', str(msg.get('seconds', 10))[:20], '--',
+                                                  str(msg.get('scene') or '')[:200]]
+                try:
+                    self.recorder.start()
+                except (OSError, ValueError) as e:      # ValueError: a NUL character in the words
+                    client.note('테스트케이스 녹화 실행 실패: %s' % e)
+            self.send_procs()
+            return
         if cmd in ('start_all', 'stop_all'):
             cmd, names = cmd[:-4], list(self.procs)
         if cmd not in ('start', 'stop') or any(n not in self.procs for n in names):
@@ -283,7 +303,7 @@ class Hub:
             self.send_procs()
 
     def stop_all(self, wait=True):
-        procs = [p for p in self.procs.values() if p.running()]
+        procs = [p for p in [*self.procs.values(), self.recorder] if p.running()]
         for p in procs:
             p.stop()
         if wait:

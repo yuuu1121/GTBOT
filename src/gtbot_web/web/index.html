@@ -72,6 +72,16 @@
       <details id="run-log"><summary>실행 로그</summary><pre id="run-log-text"></pre></details>
     </section>
 
+    <section id="rec">
+      <h2>테스트케이스 녹화 <small>모든 토픽 → regression_cases/</small></h2>
+      <div class="row">
+        <input id="rec-scene" type="text" maxlength="80" placeholder="장면 (비우면 시각으로 이름)" aria-label="장면 이름">
+        <label><input id="rec-seconds" type="number" min="1" max="120" step="1" value="10" aria-label="녹화 시간(초)"> 초</label>
+        <button id="rec-start">녹화</button>
+      </div>
+      <p id="rec-note" class="note"></p>
+    </section>
+
     <section>
       <h2><span id="sel-name">표적</span> 위치 <small>라이다 기준</small></h2>
       <dl class="big">

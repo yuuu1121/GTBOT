@@ -583,6 +583,8 @@ let socket = null;
 function sendCmd(obj) { if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(obj)); }
 $('start-all').onclick = () => sendCmd({ cmd: 'start_all' });
 $('stop-all').onclick = () => sendCmd({ cmd: 'stop_all' });
+// One regression case: every topic for the chosen seconds into regression_cases/<date>_<scene> on the robot.
+$('rec-start').onclick = () => sendCmd({ cmd: 'record', scene: $('rec-scene').value, seconds: Number($('rec-seconds').value) || 10 });
 
 // Other robots: alive while their /<agent>/imu/data_filtered keeps arriving at this robot.
 function showAgents(list) {
@@ -628,7 +630,17 @@ function onProcs(m) {
       ? `이 페이지를 닫으면 ${m.timeout_s.toFixed(0)}초 뒤 웹 서버와 여기서 켠 것들이 모두 꺼집니다.`
       : '서버를 끄면 여기서 켠 것들도 같이 꺼집니다.';
   }
-  const log = m.list.filter((p) => p.log.length).map((p) => `── ${p.label} ──\n` + p.log.join('\n')).join('\n\n');
+  const rec = m.record;       // missing while the server is still one started before this button existed
+  $('rec').hidden = !rec;     // that server ignores the command: no button is better than one that does nothing
+  if (rec) {
+    const on = rec.state === 'running' || rec.state === 'starting' || rec.state === 'stopping';
+    const last = rec.log.filter((line) => line.startsWith('[case] ')).pop();
+    $('rec-start').disabled = on;
+    $('rec-start').textContent = on ? '녹화 중…' : '녹화';
+    $('rec-note').className = 'note' + (rec.failed ? ' bad' : '');
+    $('rec-note').textContent = (rec.failed ? `녹화 실패 (코드 ${rec.exit_code}). ` : '') + (last ? last.slice(7) : '');
+  }
+  const log = m.list.concat(rec || []).filter((p) => p.log.length).map((p) => `── ${p.label} ──\n` + p.log.join('\n')).join('\n\n');
   const pre = $('run-log-text');
   if (pre.textContent !== log) { pre.textContent = log; pre.scrollTop = pre.scrollHeight; }
 }

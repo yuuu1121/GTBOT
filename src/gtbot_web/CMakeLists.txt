@@ -19,7 +19,7 @@ add_executable(cloud_overview_node src/cloud_overview_node.cpp)
 ament_target_dependencies(cloud_overview_node rclcpp sensor_msgs)
 
 install(TARGETS cloud_overview_node DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS scripts/web_server.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/web_server.py scripts/record_case.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY web launch config DESTINATION share/${PROJECT_NAME})
 
 ament_package()
