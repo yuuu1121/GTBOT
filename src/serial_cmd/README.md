@@ -33,7 +33,7 @@ CP2102 USB-UART 로 텍스트 명령(`1001`, `x` 등)을 보내는 패키지.
 
 ## 사전 조건
 
-* 모든 컴퓨터: 같은 `ROS_DOMAIN_ID` (현재 90), `ROS_LOCALHOST_ONLY` 미설정, 같은 서브넷.
+* 모든 컴퓨터: 같은 `ROS_DOMAIN_ID` (현재 218), `ROS_LOCALHOST_ONLY` 미설정, 같은 서브넷.
 * 모든 Pi: chrony 로 같은 서버에 동기화. 확인: `chronyc tracking` 의 `System time` 이 1 ms 이내.
 * 의존성: `sudo apt install python3-serial`, `dialout` 그룹.
 

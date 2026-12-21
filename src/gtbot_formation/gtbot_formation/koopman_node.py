@@ -42,7 +42,8 @@ class KoopmanFormation(Node):
                      # 포화(속도 이득 >= 1.5 /s)하는데 실기 추력->속도 지연이 1.3 s(시뮬 0.5 s)라 이득x지연 ~ 2 로
                      # 불안정 — ±0.4 m·주기 12 s 한계사이클 실측(2026-12-04). kp 0.1·kd 0.4 = 위상여유 약 30° 추정.
                      # 세 값 모두 매 틱 읽으므로 `ros2 param set /koopman_formation soft_kp 0.15` 로 주행 중 조정된다.
-                     ('soft_radius', 0.0), ('soft_kp', 0.1), ('soft_kd', 0.4),
+                     # soft_kd 0.4 -> 1.0 (2026-12-07 실기): 0.4 는 앞뒤로 ±0.3 m 를 12 s 주기로 흔들렸고 1.0 에서 3~13 cm 로 머묾.
+                     ('soft_radius', 0.0), ('soft_kp', 0.1), ('soft_kd', 1.0),
                      ('actuation_delay', 0.16), ('state_source', 'odometry'),
                      # 1.0 = 평활 무효(통과). round 6에서 rel_vel이 platform_perception의
                      # 트랙 KF 출력으로 바뀌어 여기서 또 EMA를 걸면 지연만 더한다.

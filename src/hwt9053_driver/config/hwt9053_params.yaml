@@ -11,7 +11,15 @@ hwt9053_node:
     frame_id: "imu_link"
 
     # 퍼블리시 속도 (Hz)
-    publish_rate: 50
+    publish_rate: 100
+
+    # 위치 추정(SLAM)용 /imu/slam: /imu/data_raw 에서 z 가속도의 상수만 뺀 것. 0 이면 발행 안 함.
+    # 이 IMU는 뒤집힌 채 보정되어 z 가속도에 +2 g 가 얹혀 있다 (2026-12-03 Ouster 내장 IMU와
+    # 비교 측정: 바이어스 [-0.01, +0.01, +1.99] g). /imu/data, /imu/data_raw 는 그대로 둔다.
+    slam_accel_z_bias: 19.6133
+    # /imu/slam 을 로봇 축(x 전방, y 좌측, z 위)으로 내보낸다: IMU가 Ouster 아래 뒤집혀 달려 있어
+    # (x 는 전방 그대로) y, z 부호 반전 (2026-12-03 자이로 비교 측정, 오차 1도 미만).
+    slam_robot_axes: true
 
     # TF 브로드캐스트 여부
     publish_tf: false

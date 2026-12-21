@@ -44,6 +44,15 @@ class HWT9053Node(Node):
         # 퍼블리셔 생성
         self.imu_pub = self.create_publisher(Imu, 'imu/data', 10)
         self.imu_raw_pub = self.create_publisher(Imu, 'imu/data_raw', 10)
+        # imu/slam: imu/data_raw with a constant removed from the z accelerometer, for the
+        # lidar-inertial odometry. 0 = topic not published. imu/data and imu/data_raw are unchanged.
+        self.slam_accel_z_bias = float(self.declare_parameter('slam_accel_z_bias', 0.0).value)
+        # True: imu/slam is given in the robot's axes (x forward, y left, z up): y and z negated,
+        # because the IMU hangs upside down (180 deg about its x axis, which points forward).
+        # frame_id is then slam_frame_id.
+        self.slam_robot_axes = bool(self.declare_parameter('slam_robot_axes', False).value)
+        self.slam_frame_id = self.declare_parameter('slam_frame_id', 'imu_slam').value
+        self.imu_slam_pub = self.create_publisher(Imu, 'imu/slam', 10) if self.slam_accel_z_bias else None
         self.mag_pub = self.create_publisher(MagneticField, 'imu/mag', 10)
         self.rpy_pub = self.create_publisher(Vector3Stamped, 'imu/rpy', 10)
 
@@ -141,6 +150,22 @@ class HWT9053Node(Node):
         imu_raw_msg.orientation_covariance[0] = -1.0  # 방향 없음 표시
 
         self.imu_raw_pub.publish(imu_raw_msg)
+
+        if self.imu_slam_pub is not None:
+            slam_msg = Imu()
+            slam_msg.header.stamp = stamp
+            slam_msg.header.frame_id = self.slam_frame_id if self.slam_robot_axes else self.frame_id
+            sign = -1.0 if self.slam_robot_axes else 1.0
+            slam_msg.angular_velocity.x = imu_msg.angular_velocity.x
+            slam_msg.angular_velocity.y = sign * imu_msg.angular_velocity.y
+            slam_msg.angular_velocity.z = sign * imu_msg.angular_velocity.z
+            slam_msg.angular_velocity_covariance = imu_msg.angular_velocity_covariance
+            slam_msg.linear_acceleration.x = imu_msg.linear_acceleration.x
+            slam_msg.linear_acceleration.y = sign * imu_msg.linear_acceleration.y
+            slam_msg.linear_acceleration.z = sign * (imu_msg.linear_acceleration.z - self.slam_accel_z_bias)
+            slam_msg.linear_acceleration_covariance = imu_msg.linear_acceleration_covariance
+            slam_msg.orientation_covariance[0] = -1.0
+            self.imu_slam_pub.publish(slam_msg)
 
         # 자기장 메시지
         mag_msg = MagneticField()
