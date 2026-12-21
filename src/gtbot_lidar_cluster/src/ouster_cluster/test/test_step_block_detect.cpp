@@ -492,6 +492,25 @@ TEST(StepBlockDetect, TapeRangeBiasDoesNotMoveStructuralPose)
   EXPECT_TRUE(coarse);
 }
 
+TEST(StepBlockDetect, TapeTopReadHighDoesNotOverruleRingStep)
+{
+  // Rings (z, width) of a recorded scan at 0.7 m (case moving_small-shake, frame 4). The tape top read
+  // -0.153 (short ranges lift it); the real base is about -0.195. The ring step must be kept, not
+  // replaced by the tape fallback (which gave -0.149).
+  const std::vector<std::array<double, 2>> rings = {{-0.156, 0.112}, {-0.147, 0.112}, {-0.138, 0.111},
+    {-0.133, 0.121}, {-0.125, 0.100}, {-0.117, 0.067}, {-0.110, 0.057}, {-0.100, 0.063}, {-0.092, 0.061},
+    {-0.083, 0.060}, {-0.075, 0.057}, {-0.066, 0.060}, {-0.057, 0.058}};
+  std::vector<double> z, v;
+  for (const auto & ring : rings) {
+    for (double side : {-0.5, 0.0, 0.5}) {z.push_back(ring[0]); v.push_back(side * ring[1]);}
+  }
+  bool coarse = true;
+  const double zbase = oc::estimateStepBlockZbase(z, v, -0.153, -0.251, 0.0087, 0.07, 0.07,
+    nullptr, nullptr, &coarse);
+  EXPECT_FALSE(coarse);
+  EXPECT_NEAR(zbase, -0.1917, 0.001);
+}
+
 TEST(StepBlockDetect, RoiIndicesPreserveRawPixelsAndBandClouds)
 {
   const auto cloud = sample({targetAt(1.8)});
@@ -664,4 +683,42 @@ TEST(StepBlockDetect, MissingAdjacentFaceRingDoesNotRaiseBaseBracket)
   // next ring at -0.199 used to lift the structural midpoint by 7.5 mm.
   EXPECT_FALSE(oc::pinStepBlockZbase(above, z, v, 0.033, fit, {}, base));
   EXPECT_DOUBLE_EQ(base, -0.339);
+}
+
+TEST(StepBlockDetect, WallBehindAtUpperBoxHeightIsNotTheUpperBox)
+{
+  // 2026-12-15, floating: a wall 0.18 m behind the block, seen only from the upper box's height up,
+  // read as a 0.29 m wide upper box (width ratio 3, 0 of 97 scans detected).
+  const auto target = targetAt(0.94);
+  auto cloud = sample({target});
+  const double bearing = std::atan2(target.y, target.x);
+  for (int row = 0; row < cloud.height; ++row) {
+    const double altitude = -pi / 4 + row * (pi / 2) / 127;
+    for (int col = 0; col < cloud.width; ++col) {
+      const std::size_t i = row * cloud.width + col;
+      const double azimuth = col * 2 * pi / cloud.width;
+      const Eigen::Vector3d ray(std::cos(altitude) * std::cos(azimuth),
+        std::cos(altitude) * std::sin(azimuth), std::sin(altitude));
+      // near face 0.10 m behind the block's centre, from the top of the lower box up
+      double hit = boxHit(ray, 1.34 * std::cos(bearing), 1.34 * std::sin(bearing), bearing, 0.6,
+        target.bottom + 0.15, 0.3);
+      if (!std::isfinite(hit) || (cloud.valid[i] && hit >= cloud.range[i])) {continue;}
+      hit += (static_cast<int>((i * 7) % 5) - 2) * 0.001;
+      cloud.x[i] = static_cast<float>(hit * ray.x());
+      cloud.y[i] = static_cast<float>(hit * ray.y());
+      cloud.z[i] = static_cast<float>(hit * ray.z());
+      cloud.range[i] = static_cast<float>(hit);
+      cloud.refl[i] = 60; cloud.valid[i] = 1;
+    }
+  }
+  oc::StepBlockParams p;
+  p.roi_half_near = 0.20; p.roi_range_depth = 0.45;   // the launch's region, as recorded
+  const auto off = oc::detectStepBlock(cloud, p);
+  EXPECT_FALSE(off.valid);
+  EXPECT_FALSE(off.step_found);   // the wall fills every ring over the lower box
+  p.upper_outline_tol = 0.015;
+  const auto result = oc::detectStepBlock(cloud, p);
+  ASSERT_TRUE(result.valid) << result.verdict;
+  EXPECT_TRUE(result.step_found);   // found on the second look, inside the outline
+  EXPECT_LT((result.cl - Eigen::Vector2d(target.x, target.y)).norm(), 0.006);
 }

@@ -213,6 +213,7 @@ void parameter(Options & options, const std::string & key, const std::string & v
     {"gate_tape_r2_min", &p.gate_tape_r2_min},
     {"ring_narrow_ratio", &p.ring_narrow_ratio},
     {"lower_footprint_tol", &p.lower_footprint_tol},
+    {"upper_outline_tol", &p.upper_outline_tol},
     {"ring_stray_gap", &p.ring_stray_gap},
     {"upper_ring_width_max", &p.upper_ring_width_max},
     {"gate_offset_min", &p.gate_offset_min},

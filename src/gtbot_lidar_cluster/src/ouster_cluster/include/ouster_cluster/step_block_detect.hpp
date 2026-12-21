@@ -75,6 +75,7 @@ struct StepBlockParams
   // 18 cm sideways in the rows just above the tape (snapshot 2026-12-02 17:31, 0.52 m: 10-23 per
   // row, none on the upper block) and pulled the ICP 36 mm sideways whenever those rows were used.
   double lower_footprint_tol = 0.0;
+  double upper_outline_tol = 0.0;   // > 0: drop returns over the lower box that lie outside its outline by more than this
   // Ring widths ignore points detached from the main group by more than this; 0: off.
   double ring_stray_gap = 0.0;
   // Upper-band points of a lidar ring that is wider than this (across the line of sight) are dropped;
@@ -369,7 +370,8 @@ inline double estimateStepBlockZbase(
   if (step_found) {*step_found = boundary;}
   if (split) {*split = boundary ? 0.5 * (wide + *next_narrow) : std::numeric_limits<double>::quiet_NaN();}
   constexpr double tol = 0.004, tape_tol = 0.02;
-  const double tape_lo = std::max(ztop - tape_tol, zbot + 0.05 - gap - tape_tol);
+  // Not ztop - tape_tol: up close the tape reads short and its top sits up to 6 cm high (2026-12-15, 0.7 m), so it only bounds from above.
+  const double tape_lo = zbot + 0.05 - gap - tape_tol;
   const double tape_hi = std::min(ztop + gap + tape_tol, zbot + 0.05 + tape_tol);
   // Tape bounds only validate the structural search; never shift its midpoint.
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -820,6 +822,27 @@ inline StepBlockResult detectStepBlockImpl(
     r.verdict = above_z.size() < static_cast<std::size_t>(std::max(1, p.min_above_pts)) ?
       "reject above count" : width < 0.08 || width > 0.20 ?
       "reject coarse width" : "reject above extent";
+    // The upper box stands inside the lower box's outline, so nothing outside it belongs to the block: a wall
+    // behind or beside the block at the upper box's height read as a wide upper box (2026-12-15, floating,
+    // wall 0.18 m behind). Across the line of sight and along it, from the lower band's own returns.
+    struct Outline
+    {
+      bool ok = false;
+      double v_lo = 0, v_hi = 0, d_lo = 0, d_hi = 0;
+      bool has(double v, double d) const {return v >= v_lo && v <= v_hi && d >= d_lo && d <= d_hi;}
+    };
+    auto lower_outline = [&]() {
+        Outline o;
+        if (p.upper_outline_tol <= 0 || r.lower.size() < 10) {return o;}
+        std::vector<double> v, d;
+        for (const auto & q : r.lower) {v.push_back(-q.x * st + q.y * ct); d.push_back(q.x * ct + q.y * st);}
+        o.v_lo = stepBlockPercentile(v, 0.05) - p.upper_outline_tol;
+        o.v_hi = stepBlockPercentile(v, 0.95) + p.upper_outline_tol;
+        o.d_lo = stepBlockPercentile(d, 0.05) - p.upper_outline_tol;
+        o.d_hi = o.d_lo + p.low_side + 2 * p.upper_outline_tol;   // the far end of the upper box's side face
+        o.ok = true;
+        return o;
+      };
     auto split_bands = [&](const StepBlockFit * clean_fit = nullptr) {
         // A noisy outline cannot decide whether a same-ring jump is a mixed
         // pixel. Require fit uncertainty below the 4 mm membership tolerance.
@@ -898,6 +921,17 @@ inline StepBlockResult detectStepBlockImpl(
             r.upper.push_back(q); r.roi_band[j] = 2; upper_j.push_back(j);
           }
         }
+        if (const auto o = lower_outline(); o.ok) {
+          Cloud kept;
+          std::vector<std::size_t> kept_j;
+          for (std::size_t k = 0; k < r.upper.size(); ++k) {
+            if (!o.has(-r.upper[k].x * st + r.upper[k].y * ct, r.upper[k].x * ct + r.upper[k].y * st)) {
+              r.roi_band[upper_j[k]] = 0; continue;
+            }
+            kept.push_back(r.upper[k]); kept_j.push_back(upper_j[k]);
+          }
+          r.upper = kept; upper_j = kept_j;
+        }
         if (p.upper_ring_width_max > 0 && !r.upper.empty()) {
           std::map<std::size_t, std::vector<double>> ring_v;       // row -> positions across the line of sight
           for (std::size_t k = 0; k < r.upper.size(); ++k) {
@@ -921,11 +955,30 @@ inline StepBlockResult detectStepBlockImpl(
         r.lower_count = r.lower.size(); r.upper_count = r.upper.size();
       };
     if (structure) {
-      r.zbase = estimateStepBlockZbase(above_z, above_v, candidate.ztop - p.tape_overlap, candidate.zbot - p.tape_overlap,
-        ring_gap, p.low_h, p.up_h,
-        &r.zbase_span, &r.step_found, &r.zbase_coarse, &above_d, &above_row, &r.split_z, p.ring_narrow_ratio, p.ring_stray_gap);
-      r.zbase_coarse = true;  // No pin has been established yet, even on a count rejection.
-      split_bands();
+      auto estimate_zbase = [&]() {
+          r.zbase = estimateStepBlockZbase(above_z, above_v, candidate.ztop - p.tape_overlap, candidate.zbot - p.tape_overlap,
+            ring_gap, p.low_h, p.up_h,
+            &r.zbase_span, &r.step_found, &r.zbase_coarse, &above_d, &above_row, &r.split_z, p.ring_narrow_ratio, p.ring_stray_gap);
+          r.zbase_coarse = true;  // No pin has been established yet, even on a count rejection.
+          split_bands();
+        };
+      estimate_zbase();
+      // No step: with that background every ring over the lower box reads wide. Look again without it.
+      if (const auto o = lower_outline(); !r.step_found && o.ok) {
+        Cloud in;
+        std::vector<uint8_t> in_edges;
+        std::vector<double> in_z, in_v, in_d;
+        std::vector<int> in_row;
+        for (std::size_t k = 0; k < above_z.size(); ++k) {
+          if (!o.has(above_v[k], above_d[k])) {continue;}
+          in.push_back(above[k]); in_edges.push_back(above_edges[k]); in_z.push_back(above_z[k]);
+          in_v.push_back(above_v[k]); in_d.push_back(above_d[k]); in_row.push_back(above_row[k]);
+        }
+        if (in_z.size() < above_z.size()) {
+          above = in; above_edges = in_edges; above_z = in_z; above_v = in_v; above_d = in_d; above_row = in_row;
+          estimate_zbase();
+        }
+      }
       if (zbase_lock && (r.lower_count < static_cast<std::size_t>(std::max(1, p.min_low_pts)) ||
         r.upper_count < static_cast<std::size_t>(std::max(1, p.min_up_pts)))) {
         r.zbase_from_lock = zbase_lock->value(Eigen::Vector2d(a.x, a.y), p, r.zbase);

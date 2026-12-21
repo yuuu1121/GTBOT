@@ -148,6 +148,7 @@ public:
     prm_.band_split_rings = declare_parameter("band_split_rings", prm_.band_split_rings);
     prm_.ring_narrow_ratio = declare_parameter("ring_narrow_ratio", prm_.ring_narrow_ratio);
     prm_.lower_footprint_tol = declare_parameter("lower_footprint_tol", prm_.lower_footprint_tol);
+    prm_.upper_outline_tol = declare_parameter("upper_outline_tol", prm_.upper_outline_tol);
     prm_.ring_stray_gap = declare_parameter("ring_stray_gap", prm_.ring_stray_gap);
     prm_.upper_ring_width_max = declare_parameter("upper_ring_width_max", prm_.upper_ring_width_max);
     prm_.gate_offset_min = declare_parameter("gate_offset_min", prm_.gate_offset_min);
@@ -468,6 +469,7 @@ private:
       else if (n == "band_split_rings") {prm_.band_split_rings = p.as_bool();}
       else if (n == "ring_narrow_ratio") {prm_.ring_narrow_ratio = p.as_double();}
       else if (n == "lower_footprint_tol") {prm_.lower_footprint_tol = p.as_double();}
+      else if (n == "upper_outline_tol") {prm_.upper_outline_tol = p.as_double();}
       else if (n == "ring_stray_gap") {prm_.ring_stray_gap = p.as_double();}
       else if (n == "upper_ring_width_max") {prm_.upper_ring_width_max = p.as_double();}
       else if (n == "gate_offset_min") {prm_.gate_offset_min = p.as_double();}
@@ -835,7 +837,10 @@ private:
       std::swap(tilt_, t.tilt); std::swap(have_icp_yaw_, t.have_icp_yaw); std::swap(icp_yaw_, t.icp_yaw); std::swap(kf_, t.kf);
       std::swap(quad_count_, t.quad_count); std::swap(yaw_window_, t.yaw_window);
       std::swap(quad_anchor_, t.quad_anchor); std::swap(anchor_gap_, t.anchor_gap);
-      if (filtered.valid) {t.xy = filtered.t.head<2>();} else if (r.valid) {t.xy = r.cl;}
+      // The KF while it takes this scan's detection, the detection itself when it does not: a KF that
+      // rejects its measurements coasts off, and a track that followed it lost the block to a second track.
+      if (r.valid && !(filtered.valid && filtered.frames_since_update == 0)) {t.xy = r.cl;}
+      else if (filtered.valid) {t.xy = filtered.t.head<2>();}
       // A target that was never confirmed is given up at once; a confirmed one after track_drop_frames.
       drop[i] = t.misses >= (t.confirmed ? track_drop_frames_ : 2);
       if (drop[i] && t.confirmed) {RCLCPP_INFO(get_logger(), "agent %d lost", t.slot + 1);}
@@ -1167,7 +1172,7 @@ private:
     std::uint64_t born = 0;        // creation order, to decide which of two duplicates is newer
     int hits = 0, misses = 0;      // valid detections so far / consecutive frames without one
     bool confirmed = false;        // seen track_confirm_frames times: outputs are published
-    Eigen::Vector2d xy = Eigen::Vector2d::Zero();   // last position (KF when valid), for association
+    Eigen::Vector2d xy = Eigen::Vector2d::Zero();   // last position, for association: the KF while it follows the detections, else the detection
     bool have_prior = false;
     int prior_age = 0;
     StepBlockResult prior;

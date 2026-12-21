@@ -124,6 +124,7 @@ def _node(context):
                 # 2026-12-02: wide region + ring_narrow_ratio + this = 60 % correct, 0 position jumps;
                 # original settings 45 %, 35 jumps; wide region without this is worse below 0.6 m.
                 'lower_footprint_tol': 0.02,
+                'upper_outline_tol': 0.015,   # a wall 0.18 m behind the block read as a wide upper box (2026-12-15, floating)
                 'zbase_lock_frames': 10,
                 'zbase_lock_max_age': 30,
                 'warm_rms_ok': 0.012,
@@ -143,7 +144,9 @@ def _node(context):
                 # (0.0994-0.1001 at 0.8 m, 2026-12-02); the target was dropped every few seconds.
                 'gate_low_width_min': 0.09,
                 'gate_low_width_max': 0.175,
-                'gate_tape_r2_min': 40.0,   # tape points x range^2; block 139-404, false object 2-10
+                # 20 (was 40 until 2026-12-15): a still block with its tape 0.49 m away gave 32-37 and was
+                # rejected in 127/127 frames; only 133 of its 513 tape pixels read >= anchor_refl_min there.
+                'gate_tape_r2_min': 20.0,   # tape points x range^2; block 139-404, false object 2-10
                 'gate_width_ratio_min': 0.35,
                 'gate_width_ratio_max': 0.75,
                 # Horizontal-face rings pin the base top after the first fit.
@@ -178,7 +181,11 @@ def _node(context):
                 'track_drop_frames': 30,
                 'track_min_separation': 0.15,  # [m] detections closer than this are one block
                 'kf_enable': True,
-                'kf_accel_std': 0.7,  # 1.0 until 2026-12-03, see imu_level_kf_accel_std
+                # 2.0 (was 0.7 until 2026-12-15, 1.0 until 2026-12-03): at 0.7 a target that set off at
+                # 0.45 m/s had 31 of 134 measurements thrown out, the track froze and a second one (A2) was
+                # started for the same block. 1.0 still threw out 4, 1.5 none. The node uses the larger of
+                # this and imu_level_kf_accel_std.
+                'kf_accel_std': 2.0,
                 'kf_alpha_std': 200.0,   # no-IMU fallback; must not exceed kf_admission_alpha_std
                 # kf_imu_rate_bias_std comes from launch arg `agent_imu` (true→0.5, false→500).
                 # Measurement gate: a yaw step needing more angular acceleration than this is an
