@@ -30,12 +30,19 @@ from geometry_msgs.msg import Twist
 from std_msgs.msg import Float64MultiArray
 
 
-def setpoints_to_xyn(s, axis_gain):
-    """4ch [E,W,N,S] setpoint -> (X, Y, N)."""
+def setpoints_to_xyn(s, axis_gain, xy_max=float('inf')):
+    """4ch [E,W,N,S] setpoint -> (X, Y, N).
+
+    cascade_controller 는 X, Y 를 축마다 xy_max 로 잘라 병진 방향이 틀어진다.
+    여기서 같은 비율로 줄여 방향을 유지한다."""
     sx = (s[3] - s[2]) / 2.0
     sy = (s[1] - s[0]) / 2.0
     sw = sum(s[:4]) / 4.0
-    return axis_gain[0] * sx, axis_gain[1] * sy, axis_gain[2] * sw
+    x, y = axis_gain[0] * sx, axis_gain[1] * sy
+    peak = max(abs(x), abs(y))
+    if peak > xy_max:
+        x, y = x * xy_max / peak, y * xy_max / peak
+    return x, y, axis_gain[2] * sw
 
 
 class ThrusterBridgeNode(Node):
@@ -43,6 +50,7 @@ class ThrusterBridgeNode(Node):
     def __init__(self):
         super().__init__('thruster_bridge')
         self.axis_gain = list(self.declare_parameter('axis_gain', [0.3, -0.3, 1.0]).value)
+        self.xy_max = self.declare_parameter('xy_max', 0.15).value
         in_topic = self.declare_parameter('setpoint_topic', 'thrusters').value
         out_topic = self.declare_parameter('cmd_vel_topic', 'cmd_vel').value
         if len(self.axis_gain) != 3:
@@ -57,7 +65,7 @@ class ThrusterBridgeNode(Node):
             self.get_logger().error(f'setpoint 4개가 필요합니다 (받음: {len(msg.data)})')
             return
         t = Twist()
-        t.linear.x, t.linear.y, t.angular.z = setpoints_to_xyn(msg.data, self.axis_gain)
+        t.linear.x, t.linear.y, t.angular.z = setpoints_to_xyn(msg.data, self.axis_gain, self.xy_max)
         self.pub.publish(t)
 
 

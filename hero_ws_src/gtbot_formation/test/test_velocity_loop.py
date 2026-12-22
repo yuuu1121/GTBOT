@@ -21,6 +21,7 @@ def _stub(t=10.0):
     s.k_yaw_off, s.est_vel_alpha = 0.02, 0.35
     s.yaw_off = None
     s.gyro_z = 0.0
+    s.est_hold_s = 0.5
     s.on_est = VelocityLoop.on_est.__get__(s)
     return s
 
@@ -76,6 +77,7 @@ def _loop_stub(vref_tau, v_ref0, v_meas, a_cmd):
     s.rel_vel = np.array(v_meas, dtype=float)
     s.t_est = s.t - 0.05
     s.valid_since = s.t - 10.0
+    s.est_hold_s, s.est_hold_max_m = 0.5, 0.2
     s.imu_yaw, s.t_imu = 0.0, s.t - 0.05
     s.t_acc, s.a_cmd = s.t - 0.05, np.array(a_cmd, dtype=float)
     s.dt, s.v_max, s.vref_tau = 0.05, 0.2, vref_tau

@@ -9,9 +9,12 @@
                                pwm_node ─▶ PCA9685 ─▶ ESC
 
 인자:
+  namespace:=agent1  구독할 IMU 네임스페이스 (/<namespace>/imu/...)
+  use_imu:=true    IMU 도 여기서 띄움 (기본 false: imu-madgwick.service 가 이미 띄움.
+                   켜기 전에 systemctl --user stop imu-madgwick — /dev/imu 중복 점유 방지)
   use_pwm:=false   pwm_node 없이 드라이런 (thruster_pwm_cmd 만 확인, 모터 안 돎)
   use_teleop:=false  키보드 텔레옵 없이 (외부에서 cmd_vel 발행)
-  use_mag:=true    madgwick 에 자기장 사용 (기본 false: 자이로 상대 yaw)
+  use_mag:=true    madgwick 에 자기장 사용 (기본 false: 자이로 상대 yaw, use_imu:=true 일 때만)
 """
 
 import os
@@ -39,17 +42,27 @@ def generate_launch_description():
     use_teleop = DeclareLaunchArgument('use_teleop', default_value='true')
     use_mag = DeclareLaunchArgument('use_mag', default_value='false')
 
+    namespace = DeclareLaunchArgument('namespace', default_value='agent1')
+    use_imu = DeclareLaunchArgument('use_imu', default_value='false')
+    ns = LaunchConfiguration('namespace')
+
     imu = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(imu_launch),
         launch_arguments={
             'use_rviz': 'false',
+            'namespace': ns,
             'use_mag': LaunchConfiguration('use_mag'),
         }.items(),
+        condition=IfCondition(LaunchConfiguration('use_imu')),
     )
 
     controller = Node(
         package='thruster_pwm_control', executable='cascade_controller_node',
-        name='cascade_controller', parameters=[hold_params], output='screen',
+        name='cascade_controller', output='screen',
+        parameters=[hold_params, {
+            'imu_filtered_topic': ['/', ns, '/imu/data_filtered'],
+            'imu_raw_topic': ['/', ns, '/imu/data_raw'],
+        }],
     )
 
     pwm = Node(
@@ -65,7 +78,7 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
-        use_pwm, use_teleop, use_mag,
+        use_pwm, use_teleop, use_mag, namespace, use_imu,
         imu, controller, pwm, teleop,
         RegisterEventHandler(OnProcessExit(
             target_action=teleop,

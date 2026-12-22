@@ -1,6 +1,7 @@
 # HWT9053-485 센서 파라미터 (ROS2)
-# 노드 이름(hwt9053_node) 아래 ros__parameters 로 지정한다.
-hwt9053_node:
+# /** = 네임스페이스 무관하게 적용 (namespace:=agent1 로 띄워도 이 파일이 먹도록).
+# 이 파일은 hwt9053_node 에만 넘겨지므로 다른 노드엔 영향 없음.
+/**:
   ros__parameters:
     # 시리얼 포트 설정
     port: "/dev/imu"       # udev 규칙(99-hwt9053.rules)이 CH340(1a86:7523)을 이 이름으로 고정 링크
@@ -11,7 +12,7 @@ hwt9053_node:
     frame_id: "imu_link"
 
     # 퍼블리시 속도 (Hz)
-    publish_rate: 50
+    publish_rate: 100       # 115200 baud + pymodbus>=3.16 에서 왕복 ~8.3ms. pymodbus 3.6.9 는 ~9.9ms 라 100Hz 못 채움
 
     # TF 브로드캐스트 여부
     publish_tf: false

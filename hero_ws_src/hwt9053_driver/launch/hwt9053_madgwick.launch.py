@@ -11,17 +11,21 @@ imu_filter_madgwick 로 융합해 올바른 orientation(/imu/data)을 얻는다.
 
 use_mag 인자로 자기장 사용 여부 토글:
   ros2 launch hwt9053_driver hwt9053_madgwick.launch.py use_mag:=false
+
+토픽 네임스페이스 (기본 agent1 -> /agent1/imu/...):
+  ros2 launch hwt9053_driver hwt9053_madgwick.launch.py namespace:=agent2
+  namespace:='' 로 주면 네임스페이스 없이 /imu/... (heading_hold.launch.py 가 이렇게 씀)
 """
 
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.parameter_descriptions import ParameterValue
 
 
@@ -34,6 +38,10 @@ def generate_launch_description():
         'use_mag', default_value='false',
         description='자기장으로 yaw 보정 여부. 이 로봇은 자기장 간섭이 심해(≈4255µT) '
                     '기본 false(자이로 상대 yaw, 시작 0). 절대 방위 필요시 true')
+
+    namespace_arg = DeclareLaunchArgument(
+        'namespace', default_value='agent1',
+        description='센서/madgwick 토픽 네임스페이스 (예: /agent1/imu/data_filtered). TF 는 영향 없음')
 
     use_rviz_arg = DeclareLaunchArgument(
         'use_rviz', default_value='true',
@@ -68,10 +76,18 @@ def generate_launch_description():
         ],
     )
 
+    # 센서 + madgwick 을 네임스페이스로 묶음 (토픽이 상대경로라 /<ns>/imu/... 로 나감).
+    # TF(/tf)는 절대경로라 그대로. RViz 는 TF 만 보므로 그룹 밖.
+    imu_group = GroupAction([
+        PushRosNamespace(LaunchConfiguration('namespace')),
+        hwt9053,
+        madgwick,
+    ])
+
     rviz = Node(
         package='rviz2', executable='rviz2', name='rviz2',
         arguments=['-d', rviz_config], output='screen',
         condition=IfCondition(LaunchConfiguration('use_rviz')),
     )
 
-    return LaunchDescription([use_mag_arg, use_rviz_arg, hwt9053, madgwick, rviz])
+    return LaunchDescription([namespace_arg, use_mag_arg, use_rviz_arg, imu_group, rviz])

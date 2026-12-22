@@ -27,7 +27,7 @@ class HWT9053Node(Node):
         self.baudrate = self.declare_parameter('baudrate', 115200).value
         self.device_address = self.declare_parameter('device_address', 0x50).value
         self.frame_id = self.declare_parameter('frame_id', 'imu_link').value
-        self.publish_rate = self.declare_parameter('publish_rate', 50).value
+        self.publish_rate = self.declare_parameter('publish_rate', 100).value
         self.publish_tf = self.declare_parameter('publish_tf', False).value
 
         # 공분산 값 (센서 스펙에 맞게 조정)
