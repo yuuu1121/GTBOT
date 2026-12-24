@@ -18,7 +18,8 @@ Wire format (server -> browser)
     ests    where the formation controller sees each agent (its state_est), relative to the lidar:
             list [[x, y, valid], ...], agent 1 first
     status  once a second: topic rates, which nodes are alive, clock sync, point counts,
-            agents (other robots, alive while their /<agent>/imu/data_filtered arrives)
+            agents (IMU topics, alive while they arrive: this robot's own /imu/slam first, then the
+            other robots' /<agent>/imu/data_filtered)
   binary frames, one point cloud each:
     uint8 kind (1 tape, 2 lower, 3 upper, 4 edges, 5 overview), uint8 flags (bit 0: intensity follows,
     bit 1: points are in the odometry's fixed frame, not relative to the lidar),
@@ -41,7 +42,9 @@ asleep), so closing the page shuts everything down. The short wait lets a page r
 brief Wi-Fi hiccup reconnect. Before the first browser connects the server just waits.
 """
 import collections
+import csv
 import ctypes
+import glob
 import json
 import math
 import os
@@ -62,9 +65,11 @@ from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import (PoseStamped, PoseWithCovarianceStamped,
                                TwistWithCovarianceStamped, Vector3Stamped)
 from nav_msgs.msg import Odometry
+from rclpy.experimental.events_executor import EventsExecutor
 from rclpy.node import Node
+from rclpy.serialization import deserialize_message
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Imu, PointCloud2
+from sensor_msgs.msg import Imu, NavSatFix, PointCloud2
 from std_msgs.msg import Float64MultiArray
 
 KIND = {'tape': 1, 'lower': 2, 'upper': 3, 'edges': 4, 'overview': 5}
@@ -74,11 +79,28 @@ ENCODING = {'tape': (1, False), 'lower': (1, False), 'upper': (1, False), 'edges
             'overview': (10, True)}
 WATCHED_NODES = ('os_driver', 'step_block_node', 'cloud_overview_node', 'hwt9053_node', 'gnss_node',
                  'rko_lio_online_node')
+MAIN_IMU = '메인봇'          # name of this robot's own IMU in the status frame's agents list
 RATE_WINDOW_S = 2.0
+# Performance log (PerfLog): where it goes, how many files are kept, how often a line is written.
+PERF_DIR = os.path.expanduser('~/gtbot_web_logs')
+PERF_KEEP = 20
+PERF_PERIOD_S = 5.0
+# Column name -> start of the process name as /proc shows it (15 characters at most).
+PERF_PROCS = (('overview', 'cloud_overview_'), ('driver', 'os_driver'), ('detector', 'step_block_node'),
+              ('slam', 'online_node'), ('imu', 'hwt9053_node'), ('madgwick', 'imu_filter_madg'), ('gnss', 'gnss_node'))
 
 
 def stamp_s(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
+
+
+Stamp = collections.namedtuple('Stamp', 'sec nanosec')
+
+
+def cdr_stamp(data):
+    """Header stamp of a message still in its serialized form: the stamp is its first field, after the 4 bytes
+    that say how it is encoded. Fast topics are taken this way so each message is not unpacked in Python."""
+    return Stamp(*struct.unpack_from('<iI' if data[1] & 1 else '>iI', data, 4))
 
 
 def euler_deg(q):
@@ -118,7 +140,9 @@ def encode_cloud(kind, xyz, intensity, fixed_frame=False):
 def chrony_status():
     """Clock sync as chrony sees it. Empty dict when chrony is not installed or not answering."""
     try:
-        text = subprocess.run(['chronyc', 'tracking'], capture_output=True, text=True, timeout=2).stdout
+        # -n: no reverse DNS lookup of the server. It took 39-50 ms a call (3 ms with -n) on the thread that
+        # receives the ROS messages, and up to the 2 s timeout with the name server unreachable.
+        text = subprocess.run(['chronyc', '-n', 'tracking'], capture_output=True, text=True, timeout=2).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}
     raw = dict((k.strip(), v.strip()) for k, _, v in (line.partition(':') for line in text.splitlines()))
@@ -152,6 +176,7 @@ class Proc:
         self.asked_to_stop = False
         self.exit_code = None
         self.log = collections.deque(maxlen=200)
+        self.warns = 0          # [WARN] and [ERROR] lines it has printed so far, for the performance log
         self.lock = threading.Lock()
 
     def running(self):
@@ -172,6 +197,8 @@ class Proc:
     def _read(self, proc):
         for line in proc.stdout:
             self.log.append(ANSI.sub('', line.rstrip())[:300])
+            if '[WARN]' in line or '[ERROR]' in line:
+                self.warns += 1
         proc.wait()
         self.exit_code = proc.returncode
 
@@ -235,10 +262,37 @@ class Hub:
         self.viewer_timeout_s = 3.0
         self.no_viewer_since = time.monotonic()
         self.had_viewer = False             # never exit before anyone has opened the page
+        self.last_gone = None               # how the last browser left, for the shutdown line
         self.procs_sent_at = 0.0
+        # For the performance log (PerfLog, set by main() before the loop starts).
+        self.perf = None
+        self.tx = [0, 0, 0]                 # so far: frames and bytes handed to browsers, frames a slow browser never got
+        self.web = dict(lag=0.0, rtt=0.0, quiet=0.0, stuck=0.0)    # worst since the log's last line [s], see probe()
+        self.probed_at = time.monotonic()
 
     def add_proc(self, proc):
         self.procs[proc.name] = proc
+
+    def event(self, text):
+        """Something that happened to the server: to the terminal and, as a line of its own, to the performance log."""
+        print('[gtbot_web] ' + text, flush=True)
+        self.perf.event(text)
+
+    def probe(self):
+        """Once a second on the tornado loop, for the performance log: how late the loop runs, how long each
+        browser has been silent or has left a frame unread, and a ping that carries its own send time."""
+        now, w = time.monotonic(), self.web
+        w['lag'] = max(w['lag'], now - self.probed_at - 1.0)
+        self.probed_at = now
+        for c in list(self.clients):
+            w['quiet'] = max(w['quiet'], now - c.last_pong)
+            w['stuck'] = max(w['stuck'], now - min(c.sending.values(), default=now))
+            try:
+                c.ping(struct.pack('d', now))
+            except tornado.websocket.WebSocketClosedError:
+                pass
+        if w['lag'] > 0.5 or w['quiet'] > 2.0 or w['stuck'] > 1.0:
+            self.perf.wake.set()        # stalling: the log writes now and every second, not at its next line
 
     def send_procs(self):
         """Call on the tornado loop."""
@@ -253,6 +307,7 @@ class Hub:
         """A request from a browser. Only the fixed programs in self.procs can be touched."""
         cmd, names = msg.get('cmd'), [msg.get('name')]
         if cmd == 'record':
+            self.event('browser %s: record' % client.request.remote_ip)
             # record_case.py checks both values: it clamps the seconds and cuts the scene words down to
             # letters, digits, Hangul and . _ - for the folder name. '--' keeps words that start with '-'
             # from being read as its options.
@@ -271,6 +326,7 @@ class Hub:
             cmd, names = cmd[:-4], list(self.procs)
         if cmd not in ('start', 'stop') or any(n not in self.procs for n in names):
             return
+        self.event('browser %s: %s %s' % (client.request.remote_ip, cmd, ' '.join(names)))
         for p in (self.procs[n] for n in names):
             if cmd == 'stop':
                 if p.running():
@@ -295,7 +351,8 @@ class Hub:
         if self.clients:
             self.no_viewer_since, self.had_viewer = now, True
         elif self.had_viewer and self.viewer_timeout_s > 0 and now - self.no_viewer_since > self.viewer_timeout_s:
-            print('[gtbot_web] no browser for %.1f s: shutting down' % self.viewer_timeout_s, flush=True)
+            self.event('no browser for %.1f s: shutting down (last: %s)'
+                       % (self.viewer_timeout_s, self.last_gone or 'none seen leaving'))
             self.loop.stop()
             return
         if now - self.procs_sent_at >= 1.0:
@@ -323,8 +380,9 @@ class Hub:
 class Feed(tornado.websocket.WebSocketHandler):
     def initialize(self, hub):
         self.hub = hub
-        self.sending = set()    # keys with a frame still being written to this browser
+        self.sending = {}       # key -> when its frame, still being written to this browser, was handed over
         self.waiting = {}       # key -> newest frame that arrived meanwhile
+        self.opened_at = self.last_pong = time.monotonic()
 
     def check_origin(self, origin):
         return True             # the page is opened by IP address, so there is no fixed origin to compare
@@ -332,11 +390,29 @@ class Feed(tornado.websocket.WebSocketHandler):
     def open(self):
         self.set_nodelay(True)
         self.hub.clients.add(self)
+        self.hub.event('browser %s connected' % self.request.remote_ip)
         for key, (data, binary) in list(self.hub.last.items()):
             self.offer(key, data, binary)
 
+    def on_pong(self, data):
+        now = time.monotonic()
+        self.last_pong = now
+        if len(data) == 8:      # the answer to Hub.probe's ping: its send time comes back
+            self.hub.web['rtt'] = max(self.hub.web['rtt'], now - struct.unpack('d', data)[0])
+
     def on_close(self):
         self.hub.clients.discard(self)
+        # Say why it went: the shutdown that may follow is otherwise unexplained in the terminal.
+        now = time.monotonic()
+        quiet = now - self.last_pong
+        if quiet > (self.ping_timeout or 3):
+            why = 'no answer to pings for %.1f s (link or browser stalled)' % quiet
+        elif self.close_code is not None:
+            why = 'closed by the browser (code %d)' % self.close_code
+        else:
+            why = 'connection ended without a close code, last ping answer %.1f s ago' % quiet
+        self.hub.last_gone = 'browser %s gone after %.0f s: %s' % (self.request.remote_ip, now - self.opened_at, why)
+        self.hub.event(self.hub.last_gone)
 
     def on_message(self, message):
         try:
@@ -354,17 +430,20 @@ class Feed(tornado.websocket.WebSocketHandler):
 
     def offer(self, key, data, binary):
         if key in self.sending:
+            self.hub.tx[2] += key in self.waiting   # this browser is behind: a frame it never got is dropped
             self.waiting[key] = (data, binary)      # replaces an older waiting frame
             return
         try:
             fut = self.write_message(data, binary=binary)
         except tornado.websocket.WebSocketClosedError:
             return
-        self.sending.add(key)
+        self.sending[key] = time.monotonic()
+        self.hub.tx[0] += 1
+        self.hub.tx[1] += len(data)
         self.hub.loop.add_future(fut, lambda f, k=key: self._sent(k, f))
 
     def _sent(self, key, fut):
-        self.sending.discard(key)
+        self.sending.pop(key, None)
         if fut.exception() is not None:
             return                                  # closed while writing
         nxt = self.waiting.pop(key, None)
@@ -389,6 +468,7 @@ class WebNode(Node):
         hub.viewer_timeout_s = float(self.declare_parameter('viewer_timeout_s', 3.0).value)
         self.times = collections.defaultdict(lambda: collections.deque(maxlen=64))
         self.counts = {}
+        self.rx = {}            # for PerfLog, since its last line: key -> [messages, sum of their delays, worst delay]
         self.pose_age_ms = None
         # step_block_node publishes each tracked target on /step_block/agent_<slot>/...; this must
         # be at least its max_targets.
@@ -421,10 +501,17 @@ class WebNode(Node):
         # /<agent>/imu/data_filtered, and an agent counts as alive while that topic keeps arriving.
         self.agents = list(self.declare_parameter('agents', ['agent1', 'agent2', 'agent3']).value)
         self.agent_stale_s = float(self.declare_parameter('agent_stale_s', 1.0).value)
-        self.agent_rpy = {}
+        # The IMU topics come 80-100 times a second and the page shows them once a second, so they are taken
+        # serialized (raw): unpacking each one in Python cost a large part of this process's CPU.
+        self.agent_raw = {}     # name -> the last message, still serialized; unpacked in agent_status
         for name in self.agents:
             self.create_subscription(Imu, '/%s/imu/data_filtered' % name,
-                                     lambda m, a=name: self.on_agent_imu(a, m), qos_profile_sensor_data)
+                                     lambda d, a=name: self.on_agent_imu(a, d), qos_profile_sensor_data, raw=True)
+        # This robot's own IMU, the topic the odometry (rko_lio) cannot work without. Listed before the agents.
+        self.create_subscription(Imu, '/imu/slam', lambda d: self.tick('agent:' + MAIN_IMU, cdr_stamp(d)),
+                                 qos_profile_sensor_data, raw=True)
+        # Not shown on the page: counted for the performance log only.
+        self.create_subscription(NavSatFix, '/gnss/fix', lambda m: self.tick('gnss'), 10)
         self.create_subscription(Float64MultiArray, '/formation/slots_lidar', self.on_slots, 1)
         self.create_subscription(Float64MultiArray, '/formation/est_lidar', self.on_ests, 1)
         # Until platform_perception publishes them, show the configured slots as they are with the
@@ -436,8 +523,15 @@ class WebNode(Node):
             self.default_slots = []
         self.create_timer(1.0, self.on_status)
 
-    def tick(self, key):
+    def tick(self, key, stamp=None):
+        """A message of this kind arrived; with its stamp, how long it took to get here is logged too."""
         self.times[key].append(time.monotonic())
+        got = self.rx.setdefault(key, [0, 0.0, 0.0])
+        got[0] += 1
+        if stamp is not None:
+            delay = time.time() - stamp_s(stamp)
+            got[1] += delay
+            got[2] = max(got[2], delay)
 
     def rate(self, key):
         now = time.monotonic()
@@ -455,7 +549,7 @@ class WebNode(Node):
         return age is not None and age < self.pose_stale_s
 
     def on_pose(self, slot, msg):
-        self.tick('pose%d' % slot)
+        self.tick('pose%d' % slot, msg.header.stamp)
         p, c = msg.pose.pose.position, msg.pose.covariance
         roll, pitch, yaw = euler_deg(msg.pose.pose.orientation)
         self.pose_age_ms = (time.time() - stamp_s(msg.header.stamp)) * 1000.0
@@ -487,16 +581,16 @@ class WebNode(Node):
         v, w = msg.twist.twist.linear, msg.twist.twist.angular
         self.send({'t': 'twist', 'slot': slot, 'vx': v.x, 'vy': v.y, 'w': math.degrees(w.z)}, key='twist%d' % slot)
 
-    def on_agent_imu(self, name, msg):
+    def on_agent_imu(self, name, data):
         self.tick('agent:' + name)
-        self.agent_rpy[name] = msg.orientation
+        self.agent_raw[name] = data
 
     def agent_status(self, name):
         age = self.age('agent:' + name)
         alive = age is not None and age < self.agent_stale_s
         out = {'name': name, 'alive': alive, 'rate': self.rate('agent:' + name) if alive else 0.0, 'age_s': age}
-        if alive and name in self.agent_rpy:
-            out['roll'], out['pitch'], out['yaw'] = euler_deg(self.agent_rpy[name])
+        if alive and name in self.agent_raw:
+            out['roll'], out['pitch'], out['yaw'] = euler_deg(deserialize_message(self.agent_raw[name], Imu).orientation)
         return out
 
     def on_ests(self, msg):
@@ -513,7 +607,7 @@ class WebNode(Node):
         self.send({'t': 'slots', 'xy': [[k * d[i], k * d[i + 1]] for i in range(0, len(d) - 1, 2)]})
 
     def on_slam(self, msg):
-        self.tick('slam')
+        self.tick('slam', msg.header.stamp)
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         rot = np.array([[1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.z * q.w), 2 * (q.x * q.z + q.y * q.w)],
@@ -529,7 +623,7 @@ class WebNode(Node):
         self.send({'t': 'level', 'roll': msg.vector.x, 'pitch': msg.vector.y, 'valid': msg.vector.z > 0.5})
 
     def on_cloud(self, kind, msg):
-        self.tick(kind)
+        self.tick(kind, msg.header.stamp)
         xyz, intensity = cloud_arrays(msg)
         # The overview comes in the Ouster's lidar frame (+x towards its cable); everything shown is in
         # the robot's frame (x forward, y left), 180 deg about z from it. The detector's own clouds
@@ -573,6 +667,10 @@ class WebNode(Node):
         # Only this robot's nodes: other robots run nodes of the same name under their own namespace
         # (/agent1/hwt9053_node), which must not make the IMU here look started.
         alive = set(name for name, ns in self.get_node_names_and_namespaces() if ns in ('/', '/ouster'))
+        # An agent's IMU driver was seen on the shared network as plain /hwt9053_node (2026-12-22, its topics
+        # are /agent2/imu/...): the IMU here is up only while this robot's own topic has a publisher.
+        if not self.count_publishers('/imu/data_raw'):
+            alive.discard('hwt9053_node')
         self.hub.alive_nodes = alive
         targets = []
         for slot in range(self.max_targets):
@@ -591,9 +689,173 @@ class WebNode(Node):
             'detected': any(t['detected'] for t in targets),
             'pose_age_s': pose_age, 'latency_ms': self.pose_age_ms,
             'nodes': {n: n in alive for n in WATCHED_NODES},
-            'agents': [self.agent_status(a) for a in self.agents],
+            'agents': [self.agent_status(a) for a in [MAIN_IMU] + self.agents],
             'points': dict(self.counts), 'clock': self.chrony, 'clients': len(self.hub.clients),
         })
+
+
+def _text(path):
+    """A /proc or /sys file as text; '' when it cannot be read (a sensor that is off answers with an error)."""
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _num(path, scale=1.0):
+    try:
+        return round(float(_text(path).split()[0]) * scale, 1)
+    except (ValueError, IndexError):
+        return ''
+
+
+class PerfLog(threading.Thread):
+    """Debug log for "the web got slow": a CSV file in PERF_DIR with one line every PERF_PERIOD_S (every
+    second while the browser link or the tornado loop is stalling, and at once for every Hub.event) that
+    says what arrives from the sensors, what goes to the browsers, what each program costs and how warm
+    and how well fed the board is. It runs in its own thread, so a stalled loop is still logged, and every
+    line is synced to the disk, so what was written survives a kill or a power cut. A file that does not
+    end with a 'shutting down' event belongs to a server that was killed or lost its power."""
+
+    def __init__(self, hub, node):
+        super().__init__(daemon=True)
+        self.hub, self.node = hub, node
+        self.events = collections.deque()
+        self.wake = threading.Event()
+        self.stopping = False
+        self.cpu, self.used, self.net, self.tx = {}, {}, ['', ''], [0, 0, 0]
+
+        def first(pattern):
+            return (sorted(glob.glob(pattern)) or [''])[0]
+        # Where this board keeps its numbers, found by name: zone and hwmon numbers differ between boots.
+        zones = {_text(z + '/type'): z + '/temp' for z in glob.glob('/sys/class/thermal/thermal_zone*')}
+        ina = '/sys/bus/i2c/drivers/ina3221/*/hwmon/hwmon*/'      # channel 1 is VDD_IN, the board's supply
+        self.files = {'temp_cpu': (zones.get('cpu-thermal', ''), 1e-3), 'temp_gpu': (zones.get('gpu-thermal', ''), 1e-3),
+                      'temp_tj': (zones.get('tj-thermal', ''), 1e-3), 'fan_rpm': (first('/sys/class/hwmon/*/rpm'), 1.0),
+                      'vin_mv': (first(ina + 'in1_input'), 1.0), 'iin_ma': (first(ina + 'curr1_input'), 1.0)}
+        self.freqs = glob.glob('/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq')
+        # What slows the board down when it is hot; the fan and the 70 degC surface warning do not.
+        self.throttles = [c + '/cur_state' for c in glob.glob('/sys/class/thermal/cooling_device*')
+                          if _text(c + '/type') not in ('pwm-fan', 'hot-surface-alert')]
+        self.wifi = os.path.basename(os.path.dirname(first('/sys/class/net/*/wireless')))
+
+    def event(self, text):
+        self.events.append(text)
+        self.wake.set()
+
+    def stop(self):
+        """Write what is still waiting and close the file."""
+        self.stopping = True
+        self.wake.set()
+        self.join(2.0)
+
+    def run(self):
+        os.makedirs(PERF_DIR, exist_ok=True)
+        for old in sorted(glob.glob(os.path.join(PERF_DIR, 'perf_*.csv')))[:-(PERF_KEEP - 1)]:
+            os.remove(old)
+        names = list(self.sample(1.0)[0])       # also the baseline the first line's rates are counted from
+        with open(os.path.join(PERF_DIR, time.strftime('perf_%Y-%m-%d_%H%M%S.csv')), 'w', newline='') as f:
+            out = csv.writer(f)
+            out.writerow(['time', 'up_s', 'late_s', *names, 'event'])
+            started = last = time.monotonic()
+            due = last + 1.0
+            while not self.stopping or self.events:
+                timed_out = not self.wake.wait(max(0.0, due - time.monotonic()))
+                self.wake.clear()
+                now = time.monotonic()
+                # Woken later than asked: not the loop but the whole machine is stalling.
+                late = max(0.0, now - due) if timed_out else 0.0
+                values, sampled = [''] * len(names), now - last >= 0.9
+                if sampled:             # sooner (an event right after a line) the rates would be noise
+                    row, stalling = self.sample(now - last)
+                    values, last = list(row.values()), now
+                    due = now + (1.0 if stalling or late > 1.0 else PERF_PERIOD_S)
+                texts = [self.events.popleft() for _ in range(len(self.events))]
+                if sampled or texts:
+                    out.writerow([time.strftime('%Y-%m-%d %H:%M:%S'), round(now - started), round(late, 2),
+                                  *values, ' | '.join(texts)])
+                    f.flush()
+                    os.fsync(f.fileno())    # on the disk now: a kill or a power cut loses nothing written so far
+
+    def sample(self, dt):
+        """One line's columns, and whether the browser link or the loop is stalling."""
+        hub, now, row = self.hub, time.monotonic(), {}
+        # The whole machine: all cores together and the busiest one [%], memory, heat, supply, Wi-Fi.
+        cpu = {}
+        for p in (line.split() for line in _text('/proc/stat').split('\n')):
+            if p and p[0].startswith('cpu'):
+                v = [int(x) for x in p[1:9]]
+                cpu[p[0]] = (sum(v) - v[3] - v[4], sum(v))      # busy, all (idle and waiting for the disk are not busy)
+        use = [100.0 * (busy - self.cpu.get(k, (busy, all_))[0]) / max(all_ - self.cpu.get(k, (busy, all_))[1], 1)
+               for k, (busy, all_) in sorted(cpu.items())]      # 'cpu', all cores together, sorts first
+        self.cpu = cpu
+        row['cpu_pct'], row['cpu_core_max'], row['load1'] = round(use[0], 1), round(max(use[1:]), 1), _num('/proc/loadavg')
+        mem = dict(line.split(':') for line in _text('/proc/meminfo').split('\n'))
+        row['mem_avail_mb'] = int(mem['MemAvailable'].split()[0]) // 1024
+        row['swap_used_mb'] = (int(mem['SwapTotal'].split()[0]) - int(mem['SwapFree'].split()[0])) // 1024
+        for name, (path, scale) in self.files.items():
+            row[name] = _num(path, scale)
+        freqs = [v for v in (_num(p, 1e-3) for p in self.freqs) if v != '']
+        row['cpu_mhz'] = round(sum(freqs) / len(freqs)) if freqs else ''
+        row['throttle'] = max([v for v in map(_num, self.throttles) if v != ''] or [''])
+        net = [_num('/sys/class/net/%s/statistics/%s_bytes' % (self.wifi, d)) for d in ('rx', 'tx')]
+        for d, v, was in zip(('rx', 'tx'), net, self.net):
+            row['wifi_%s_kB_s' % d] = round((v - was) / dt / 1000, 1) if '' not in (v, was) else ''
+        self.net = net
+        row['wifi_dbm'] = next((float(p[3]) for p in (line.split() for line in _text('/proc/net/wireless').split('\n')[2:])
+                                if len(p) > 3 and p[0] == self.wifi + ':'), '')
+        # Each program: percent of one core and MB, and the busiest process that is none of them.
+        hz, page_mb = os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE') / 2.0 ** 20
+        cost = {name: [0.0, 0.0] for name in ['web'] + [n for n, _ in PERF_PROCS]}
+        used, other = {}, ('', 0.0)
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            s = _text('/proc/%s/stat' % pid)
+            if not s:
+                continue                # gone meanwhile
+            comm, f = s[s.index('(') + 1:s.rindex(')')], s[s.rindex(')') + 2:].split()
+            used[pid] = (int(f[11]) + int(f[12])) / hz          # user + system time so far [s]
+            # Not seen at the last line: started since, so all it has used so far was used in this interval.
+            pct = max(0.0, 100.0 * (used[pid] - self.used.get(pid, 0.0)) / dt)
+            name = 'web' if pid == str(os.getpid()) else next((n for n, start in PERF_PROCS if comm.startswith(start)), None)
+            if name:
+                cost[name][0] += pct
+                cost[name][1] += int(f[21]) * page_mb
+            elif pct > other[1]:
+                other = (comm, pct)
+        self.used = used
+        for name, (pct, mb) in cost.items():
+            row['cpu_' + name], row['mem_' + name] = round(pct, 1), round(mb)
+        row['cpu_other_top'] = '%s %.0f' % other if other[0] else ''
+        # What arrived from the sensors: messages per second, and for stamped ones the mean and worst delay
+        # from the stamp to here [ms]. 'pose' is all tracked targets together.
+        rx, self.node.rx = self.node.rx, {}
+        slots = ['pose%d' % s for s in range(self.node.max_targets)]
+        for col, keys in (('overview', ['overview']), ('tape', ['tape']), ('pose', slots), ('slam', ['slam']),
+                          ('imu', ['agent:' + MAIN_IMU])):
+            got = [rx[k] for k in keys if k in rx]
+            n = sum(g[0] for g in got)
+            row['rx_%s_hz' % col] = round(n / dt, 1)
+            row['rx_%s_ms' % col] = round(1000 * sum(g[1] for g in got) / n) if n else ''
+            row['rx_%s_ms_max' % col] = round(1000 * max(g[2] for g in got)) if n else ''
+        row['targets'] = sum(k in rx for k in slots)
+        for key in ['gnss'] + ['agent:' + a for a in self.node.agents]:
+            row['rx_%s_hz' % key.split(':')[-1]] = round(rx.get(key, [0])[0] / dt, 1)
+        # The browsers: see Hub.probe for lag, rtt, quiet and stuck.
+        w, hub.web = hub.web, dict.fromkeys(hub.web, 0.0)
+        lag = max(w['lag'], now - hub.probed_at - 1.0, 0.0)     # the second term: the loop has not run at all since
+        tx = list(hub.tx)
+        sent, sent_bytes, skipped = ((a - b) / dt for a, b in zip(tx, self.tx))
+        self.tx = tx
+        row['clients'], row['loop_lag_ms'] = len(hub.clients), round(1000 * lag)
+        row['ws_rtt_ms'] = round(1000 * w['rtt']) if w['rtt'] else ''
+        row['ws_quiet_s'], row['ws_stuck_s'] = round(w['quiet'], 1), round(w['stuck'], 1)
+        row['tx_hz'], row['tx_kB_s'], row['tx_skip_hz'] = round(sent, 1), round(sent_bytes / 1000, 1), round(skipped, 1)
+        # The programs started from the page: running (1) or how they ended, and their warnings so far.
+        for p in hub.procs.values():
+            row['run_' + p.name] = 1 if p.running() else '' if p.exit_code is None else 'exit %s' % p.exit_code
+            row['warn_' + p.name] = p.warns
+        return row, lag > 0.5 or w['quiet'] > 2.0 or w['stuck'] > 1.0
 
 
 def model_path():
@@ -648,23 +910,40 @@ def main():
     node.get_logger().info('web view on http://%s:%d/ (files: %s)' % (
         socket.gethostname() if node.address == '0.0.0.0' else node.address, node.port, web_dir))
 
+    # The events executor hands each message over from C++; rclpy.spin walks every subscription in Python for
+    # each one. Experimental in Jazzy: to go back, drop these two lines and call rclpy.spin(node) below.
+    executor = EventsExecutor()
+    executor.add_node(node)
+
     def spin_quietly():
-        try:
-            rclpy.spin(node)
-        except Exception:       # Ctrl+C / shutdown while waiting: nothing to report
-            pass
+        # A callback that raises ends spin() (the executor logs it): go back in, or reception stops for good
+        # while the executor's queue keeps growing.
+        while rclpy.ok():
+            try:
+                executor.spin()
+            except Exception:       # Ctrl+C / shutdown while waiting: nothing to report
+                pass
     spin = threading.Thread(target=spin_quietly, daemon=True)
     spin.start()
+    hub.perf = PerfLog(hub, node)
+    hub.probed_at = time.monotonic()    # the start-up until here is not the loop running late
+    hub.perf.start()
     tornado.ioloop.PeriodicCallback(hub.watch_viewers, 200).start()
+    tornado.ioloop.PeriodicCallback(hub.probe, 1000).start()
+
+    def leave(why):
+        hub.event(why + ': shutting down')
+        hub.loop.stop()
     # SIGTERM (systemd, `kill`) must also take the started programs down, not only Ctrl+C.
-    signal.signal(signal.SIGTERM, lambda *_: hub.loop.add_callback_from_signal(hub.loop.stop))
+    signal.signal(signal.SIGTERM, lambda *_: hub.loop.add_callback_from_signal(leave, 'SIGTERM'))
     try:
         hub.loop.start()
     except KeyboardInterrupt:
-        pass
+        hub.event('Ctrl+C: shutting down')
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)    # a second Ctrl+C must not cut the cleanup short
         hub.stop_all(wait=True)
+        hub.perf.stop()
         rclpy.try_shutdown() if hasattr(rclpy, 'try_shutdown') else rclpy.shutdown()
         # Let the spin thread return before the interpreter exits; exiting under it aborts the
         # process ("terminate called without an active exception", exit code -6).

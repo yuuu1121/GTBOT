@@ -3,7 +3,8 @@
 formation.launch.py가 이 파일을 include해 파라미터 중복을 없앤다."""
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import UnlessCondition
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -20,6 +21,9 @@ def generate_launch_description():
         DeclareLaunchArgument('imu_yaw_sign', default_value='1.0'),
         DeclareLaunchArgument('lidar_yaw_bias', default_value='0.0'),
         DeclareLaunchArgument('solo', default_value='false'),
+        DeclareLaunchArgument('real_agents', default_value=''),
+        DeclareLaunchArgument('step_yaw_offset_2', default_value='0.0'),
+        DeclareLaunchArgument('step_meas_max_age', default_value='0.0'),
         DeclareLaunchArgument('input_mode', default_value='boxes'),
         DeclareLaunchArgument('det_dropout', default_value='0.0'),
         # 반복 런이 같은 잡음 궤적을 반복하지 않도록 시드를 런마다 바꾼다
@@ -37,6 +41,8 @@ def generate_launch_description():
         #   -0.053~+0.047 m(scn 주석 참조)라 [-0.5,0]→[-0.15,+0.10].
         Node(package='ouster_cluster', executable='ouster_cluster_node',
              name='ouster_cluster_node',
+             # step 모드는 스텝블록 검출기(웹이 켠 것)의 결과만 쓴다: 이 노드의 boxes 는 안 쓰이므로 띄우지 않는다.
+             condition=UnlessCondition(PythonExpression(["'", LaunchConfiguration('input_mode'), "' == 'step'"])),
              parameters=[{
                  'input_topic': '/ouster/points',  # ouster-ros 규약(드라이버 기본값) — 실기·시뮬 동일 설정
                  'preprocess_max_range': 5.0,
@@ -128,7 +134,10 @@ def generate_launch_description():
              # 소비한다 — 실기 hardware_platform.launch와 같은 구성이다.
              # intensity_min은 'points' 경로 전용이라 이 모드에서는 쓰이지 않는다.
              parameters=[{'input_mode': LaunchConfiguration('input_mode'), 'intensity_min': 100.0,
-                          'lidar_yaw_bias': bias, 'solo': ParameterValue(LaunchConfiguration('solo'), value_type=bool), 'imu_yaw_sign': imu_sign, 'det_dropout': dropout,
+                          'lidar_yaw_bias': bias, 'solo': ParameterValue(LaunchConfiguration('solo'), value_type=bool),
+                          'real_agents': ParameterValue(LaunchConfiguration('real_agents'), value_type=str),
+                          'step_yaw_offset_2': ParameterValue(LaunchConfiguration('step_yaw_offset_2'), value_type=float),
+                          'step_meas_max_age': ParameterValue(LaunchConfiguration('step_meas_max_age'), value_type=float), 'imu_yaw_sign': imu_sign, 'det_dropout': dropout,
                           'dropout_seed': dseed, 'dropout_mode': dmode, 'inc_phi_zero': pzero,
                           'phi_log': LaunchConfiguration('phi_log')}]),
     ])

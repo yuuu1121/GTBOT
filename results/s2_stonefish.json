@@ -1,0 +1,8 @@
+{
+ "frozen_1step_rmse": {
+  "linear": 0.017656223666588398,
+  "bilinear": 0.01023925690007616
+ },
+ "gate_s2_pass": true,
+ "warmup_steps": 200
+}

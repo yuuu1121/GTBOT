@@ -125,6 +125,14 @@ def _node(context):
                 # original settings 45 %, 35 jumps; wide region without this is worse below 0.6 m.
                 'lower_footprint_tol': 0.02,
                 'upper_outline_tol': 0.015,   # a wall 0.18 m behind the block read as a wide upper box (2026-12-15, floating)
+                # Agent 1 or 2 by the dark strips on the reflective band (2026-12-21): the strips lie 24-32 mm
+                # apart on agent 1 (one every 20 deg) and 61-65 mm on agent 2 (every 45 deg). 0: off.
+                'tape_pitch_split': 0.045,
+                'tape_pitch_max_range': 3.5,   # [m] to the block centre; measured with the band 0.45 m and 2.1 m away, and in one recorded scene at 2.9 m
+                # A strip is a fall of this share below the band beside it. It goes with the tape the strips are
+                # made of: black insulating tape (2026-12-22) reads right from 0.12 to 0.35 at 0.8 m and 1.5 m;
+                # the dark tape before it needed 0.045 and read agent 2 as agent 1 with the black one.
+                'tape_strip_depth': 0.15,
                 'zbase_lock_frames': 10,
                 'zbase_lock_max_age': 30,
                 'warm_rms_ok': 0.012,
@@ -146,7 +154,7 @@ def _node(context):
                 'gate_low_width_max': 0.175,
                 # 20 (was 40 until 2026-12-15): a still block with its tape 0.49 m away gave 32-37 and was
                 # rejected in 127/127 frames; only 133 of its 513 tape pixels read >= anchor_refl_min there.
-                'gate_tape_r2_min': 20.0,   # tape points x range^2; block 139-404, false object 2-10
+                'gate_tape_r2_min': 12.0,   # tape points x range^2; false object 2-10. 20 until 2026-12-22: with black strips agent 1 reads 19-20 at 0.8 m
                 'gate_width_ratio_min': 0.35,
                 'gate_width_ratio_max': 0.75,
                 # Horizontal-face rings pin the base top after the first fit.
@@ -174,12 +182,21 @@ def _node(context):
                 # Several targets at once: each keeps its own detector prior, ICP and KF and is
                 # published on /step_block/agent_<number from 1>/pose_kf (also twist_kf, pose_icp, pose).
                 # /step_block/pose_kf carries the lowest confirmed slot. Fixed at start-up.
-                'max_targets': 4,
+                'max_targets': 3,   # three agents at most
                 'track_confirm_frames': 3,   # valid detections before a new target is output
                 # Missed frames before a target is given up. 3 s: on the water the gates fail in runs of
                 # 1-2 s (upper step seen by one lidar row at 1.7 m); every give-up restarts the heading.
                 'track_drop_frames': 30,
                 'track_min_separation': 0.15,  # [m] detections closer than this are one block
+                # A track followed without a break keeps its number whatever its band reads later. Tracks
+                # closer together than this [m] may have changed places and are read again (so are two
+                # tracks that both read as the same agent). A detection goes to the nearest track within
+                # prior_gate_xy (0.3 m): tracks further apart than 0.4 change places only when one is
+                # more than 0.1 m off its block. 0: never by distance. The agents stood 0.51-0.62 m apart
+                # in the 2026-12-22 cases, so a larger value would leave them unlocked there.
+                'track_id_recheck_range': 0.4,
+                # ICP hypothesis solves side by side: same results for any count, 1 = the serial path.
+                'icp_threads': 4,
                 'kf_enable': True,
                 # 2.0 (was 0.7 until 2026-12-15, 1.0 until 2026-12-03): at 0.7 a target that set off at
                 # 0.45 m/s had 31 of 134 measurements thrown out, the track froze and a second one (A2) was

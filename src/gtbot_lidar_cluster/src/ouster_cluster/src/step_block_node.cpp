@@ -28,89 +28,12 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <pcl_conversions/pcl_conversions.h>
 
-#include "ouster_cluster/ouster_convert.hpp"
 #include "ouster_cluster/step_block_kf.hpp"
 #include "ouster_cluster/step_block_photo.hpp"
+#include "ouster_cluster/step_block_scan.hpp"
 
 namespace ouster_cluster
 {
-
-// Preserve row/column indices, including NaNs and zero returns. Iterators use
-// field-matched types; padded rows are packed before constructing iterators.
-static OrganizedCloud organizedFromMsg(const sensor_msgs::msg::PointCloud2 & msg)
-{
-  OrganizedCloud out;
-  using Field = sensor_msgs::msg::PointField;
-  if (fieldDatatype(msg, "x") != Field::FLOAT32 ||
-    fieldDatatype(msg, "y") != Field::FLOAT32 ||
-    fieldDatatype(msg, "z") != Field::FLOAT32 ||
-    fieldDatatype(msg, "reflectivity") != Field::UINT16 ||
-    msg.width == 0 || msg.height == 0 || msg.point_step == 0)
-  {
-    return out;
-  }
-  const std::size_t row_bytes = static_cast<std::size_t>(msg.width) * msg.point_step;
-  if (msg.row_step < row_bytes ||
-    static_cast<std::size_t>(msg.row_step) * msg.height > msg.data.size())
-  {
-    return out;
-  }
-  for (const auto & field : msg.fields) {
-    if ((field.name == "x" || field.name == "y" || field.name == "z") &&
-      static_cast<std::size_t>(field.offset) + sizeof(float) > msg.point_step)
-    {
-      return out;
-    }
-    if (field.name == "reflectivity" &&
-      static_cast<std::size_t>(field.offset) + sizeof(uint16_t) > msg.point_step)
-    {
-      return out;
-    }
-  }
-  sensor_msgs::msg::PointCloud2 packed;
-  const sensor_msgs::msg::PointCloud2 * source = &msg;
-  const uint16_t endian_probe = 1;
-  const bool host_big = *reinterpret_cast<const uint8_t *>(&endian_probe) == 0;
-  if (msg.row_step != row_bytes || msg.is_bigendian != host_big) {
-    packed = msg;
-    packed.row_step = static_cast<uint32_t>(row_bytes);
-    packed.data.resize(row_bytes * msg.height);
-    for (std::size_t row = 0; row < msg.height; ++row) {
-      std::copy_n(msg.data.begin() + row * msg.row_step, row_bytes,
-        packed.data.begin() + row * row_bytes);
-    }
-    if (msg.is_bigendian != host_big) {
-      for (std::size_t i = 0; i < static_cast<std::size_t>(msg.width) * msg.height; ++i) {
-        for (const auto & field : msg.fields) {
-          const std::size_t bytes = field.name == "reflectivity" ? 2 :
-            ((field.name == "x" || field.name == "y" || field.name == "z") ? 4 : 0);
-          if (bytes != 0) {
-            auto first = packed.data.begin() + i * msg.point_step + field.offset;
-            std::reverse(first, first + bytes);
-          }
-        }
-      }
-      packed.is_bigendian = host_big;
-    }
-    source = &packed;
-  }
-  out.width = static_cast<int>(msg.width);
-  out.height = static_cast<int>(msg.height);
-  const std::size_t n = static_cast<std::size_t>(msg.width) * msg.height;
-  out.x.resize(n); out.y.resize(n); out.z.resize(n);
-  out.refl.resize(n); out.range.resize(n); out.valid.resize(n);
-  sensor_msgs::PointCloud2ConstIterator<float> x(*source, "x"), y(*source, "y"),
-    z(*source, "z");
-  sensor_msgs::PointCloud2ConstIterator<uint16_t> refl(*source, "reflectivity");
-  for (std::size_t i = 0; i < n; ++i, ++x, ++y, ++z, ++refl) {
-    out.x[i] = *x; out.y[i] = *y; out.z[i] = *z;
-    out.refl[i] = static_cast<float>(*refl);
-    out.range[i] = std::sqrt(*x * *x + *y * *y + *z * *z);
-    out.valid[i] = std::isfinite(*x) && std::isfinite(*y) && std::isfinite(*z) &&
-      out.range[i] > 0.0f;
-  }
-  return out;
-}
 
 class StepBlockNode : public rclcpp::Node
 {
@@ -149,6 +72,9 @@ public:
     prm_.ring_narrow_ratio = declare_parameter("ring_narrow_ratio", prm_.ring_narrow_ratio);
     prm_.lower_footprint_tol = declare_parameter("lower_footprint_tol", prm_.lower_footprint_tol);
     prm_.upper_outline_tol = declare_parameter("upper_outline_tol", prm_.upper_outline_tol);
+    prm_.tape_pitch_split = declare_parameter("tape_pitch_split", prm_.tape_pitch_split);
+    prm_.tape_pitch_max_range = declare_parameter("tape_pitch_max_range", prm_.tape_pitch_max_range);
+    prm_.tape_strip_depth = declare_parameter("tape_strip_depth", prm_.tape_strip_depth);
     prm_.ring_stray_gap = declare_parameter("ring_stray_gap", prm_.ring_stray_gap);
     prm_.upper_ring_width_max = declare_parameter("upper_ring_width_max", prm_.upper_ring_width_max);
     prm_.gate_offset_min = declare_parameter("gate_offset_min", prm_.gate_offset_min);
@@ -202,6 +128,7 @@ public:
     track_confirm_frames_ = std::max<int>(1, declare_parameter("track_confirm_frames", track_confirm_frames_));
     track_drop_frames_ = std::max<int>(1, declare_parameter("track_drop_frames", track_drop_frames_));
     track_min_separation_ = declare_parameter("track_min_separation", track_min_separation_);
+    track_id_recheck_range_ = declare_parameter("track_id_recheck_range", track_id_recheck_range_);   // this one may change while running
     kf_prm_.gate_chi2 = declare_parameter("kf_gate_chi2", kf_prm_.gate_chi2);
     kf_prm_.reset_frames = declare_parameter("kf_reset_frames", kf_prm_.reset_frames);
     if (!kf_prm_.valid()) {throw std::invalid_argument("invalid KF noise/gate/reset parameters");}
@@ -247,6 +174,7 @@ public:
     icp_prm_.ambiguity_margin = declare_parameter("ambiguity_margin", icp_prm_.ambiguity_margin);
     icp_prm_.min_hits = declare_parameter("min_hits", icp_prm_.min_hits);
     icp_prm_.max_iter = declare_parameter("max_iter", icp_prm_.max_iter);
+    icp_prm_.threads = std::clamp<int64_t>(declare_parameter<int64_t>("icp_threads", icp_prm_.threads), 1, 4);
     mesh_ = loadBinaryStl(model_stl_); fit_faces_ = selectFitFaces(mesh_);
     RCLCPP_INFO(get_logger(), "ICP mesh triangles=%zu fit=%zu", mesh_.a.size(), fit_faces_.size());
     timing_log_ = declare_parameter("timing_log", false);
@@ -287,14 +215,17 @@ public:
         } else {RCLCPP_WARN(get_logger(), "IMU metadata transforms invalid; retaining previous/default rotation");}
       });
     // The target robot's own IMU (filtered orientation, e.g. /agent1/imu/data_filtered). Its yaw
-    // rate goes into the KF prediction of every tracked target: targets are not told apart yet.
+    // rate goes into the KF prediction of the track that is that agent (see agent_yaw_rate_ in onCloud).
     // Empty: not used. Stamps are that robot's clock, so both must follow the same chrony server.
     const auto agent_imu_topic = declare_parameter("agent_imu_topic", std::string(), startup_only);
     agent_imu_max_gap_ = declare_parameter("agent_imu_max_gap_s", 0.1, startup_only);
     if (!std::isfinite(agent_imu_max_gap_) || agent_imu_max_gap_ <= 0) {
       throw std::invalid_argument("agent_imu_max_gap_s must be positive");
     }
-    agent_yaw_ = AgentYawHistory(agent_imu_max_gap_);
+    // Never fewer than two: a band read as agent 2 looks up the second even where one target is tracked.
+    agent_yaws_.assign(std::max(2, max_targets_), AgentYawHistory(agent_imu_max_gap_));
+    agent_rates_.assign(agent_yaws_.size(), std::numeric_limits<double>::quiet_NaN());
+    agent_rate_seen_.assign(agent_yaws_.size(), false);
     // While the agent IMU is in use: an ICP yaw further than this from the gyro-carried median of
     // the last 3 s is not given to the KF (position still is). 0: off.
     agent_yaw_outlier_deg_ = declare_parameter("agent_yaw_outlier_deg", 4.0, startup_only);
@@ -305,12 +236,19 @@ public:
     // the heading the gyros carry instead of from the ICP itself. See QuadrantAnchor.
     agent_quadrant_anchor_ = declare_parameter("agent_quadrant_anchor", false, startup_only);
     if (!agent_imu_topic.empty()) {
-      agent_imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(agent_imu_topic, rclcpp::SensorDataQoS().keep_last(50),
-        [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
-          agent_yaw_.add(imuStamp(msg->header.stamp), msg->orientation.x, msg->orientation.y,
-            msg->orientation.z, msg->orientation.w);
-        });
-      RCLCPP_INFO(get_logger(), "agent IMU: %s", agent_imu_topic.c_str());
+      // One IMU per agent: the topic names agent 1's, and "agent1" in it is rewritten for the others.
+      // A topic without "agent1" serves agent 1 alone. Which track is which agent: Track::id_votes.
+      const auto at = agent_imu_topic.find("agent1");
+      for (int slot = 0; slot < (at == std::string::npos ? 1 : max_targets_); ++slot) {
+        auto topic = agent_imu_topic;
+        if (slot > 0) {topic.replace(at, 6, "agent" + std::to_string(slot + 1));}
+        agent_imu_subs_.push_back(create_subscription<sensor_msgs::msg::Imu>(topic, rclcpp::SensorDataQoS().keep_last(50),
+          [this, slot](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
+            agent_yaws_[slot].add(imuStamp(msg->header.stamp), msg->orientation.x, msg->orientation.y,
+              msg->orientation.z, msg->orientation.w);
+          }));
+        RCLCPP_INFO(get_logger(), "agent %d IMU: %s", slot + 1, topic.c_str());
+      }
     }
     level_pub_ = create_publisher<geometry_msgs::msg::Vector3Stamped>("/step_block/level", 10);
     imu_watchdog_ = create_wall_timer(std::chrono::milliseconds(200), [this]() {
@@ -470,6 +408,10 @@ private:
       else if (n == "ring_narrow_ratio") {prm_.ring_narrow_ratio = p.as_double();}
       else if (n == "lower_footprint_tol") {prm_.lower_footprint_tol = p.as_double();}
       else if (n == "upper_outline_tol") {prm_.upper_outline_tol = p.as_double();}
+      else if (n == "tape_pitch_split") {prm_.tape_pitch_split = p.as_double();}
+      else if (n == "tape_pitch_max_range") {prm_.tape_pitch_max_range = p.as_double();}
+      else if (n == "tape_strip_depth") {prm_.tape_strip_depth = p.as_double();}
+      else if (n == "track_id_recheck_range") {track_id_recheck_range_ = p.as_double();}
       else if (n == "ring_stray_gap") {prm_.ring_stray_gap = p.as_double();}
       else if (n == "upper_ring_width_max") {prm_.upper_ring_width_max = p.as_double();}
       else if (n == "gate_offset_min") {prm_.gate_offset_min = p.as_double();}
@@ -523,6 +465,7 @@ private:
       else if (n == "ambiguity_margin") {icp_prm_.ambiguity_margin = p.as_double();}
       else if (n == "min_hits") {icp_prm_.min_hits = static_cast<int>(p.as_int());}
       else if (n == "max_iter") {icp_prm_.max_iter = static_cast<int>(p.as_int());}
+      else if (n == "icp_threads") {icp_prm_.threads = std::clamp<int64_t>(p.as_int(), 1, 4);}
       else if (n == "icp_enable") {icp_enable_ = p.as_bool(); tracks_.clear();}
       else if (n == "kf_enable") {kf_enable_ = p.as_bool(); tracks_.clear();}
       else if (n == "model_stl") {
@@ -559,6 +502,7 @@ private:
   void publishCloud(const Cloud & cloud, const std_msgs::msg::Header & header,
     const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pub)
   {
+    if (pub->get_subscription_count() == 0) {return;}
     sensor_msgs::msg::PointCloud2 msg;
     pcl::toROSMsg(cloud, msg);
     if (output_.active()) {
@@ -691,7 +635,9 @@ private:
     }
   }
 
-  void onCloud(sensor_msgs::msg::PointCloud2::UniquePtr msg)
+  // SharedPtr, not UniquePtr: rclcpp copies the whole 12.6 MB scan to hand out a UniquePtr. The scan is allocated
+  // for this one callback, so it may be changed.
+  void onCloud(sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
     updateEgoMotion(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9);
     auto level = level_filter_.at(imuStamp(msg->header.stamp) + imu_level_time_offset_);
@@ -704,30 +650,30 @@ private:
     const double imu_yaw_rate = level_filter_.targetYawRate(previous_level_stamp, last_stamp_ + imu_level_time_offset_);
     // Same interval (scan midpoint to scan midpoint) from the target's IMU. Used only together with
     // the leveled frame: without it the lidar's own turning is unknown and the yaw axes differ.
-    agent_yaw_rate_ = agent_imu_sub_ && level.valid ?
-      agent_yaw_.rate(previous_level_stamp, last_stamp_ + imu_level_time_offset_) :
-      std::numeric_limits<double>::quiet_NaN();
-    if (agent_imu_sub_ && std::isfinite(agent_yaw_rate_) != agent_rate_seen_) {
-      agent_rate_seen_ = std::isfinite(agent_yaw_rate_);
-      RCLCPP_INFO(get_logger(), agent_rate_seen_ ? "agent IMU in use: its yaw rate drives the KF prediction" :
-        "agent IMU not usable (no data, gap, or leveling off): KF runs without it");
+    for (std::size_t s = 0; s < agent_imu_subs_.size(); ++s) {
+      agent_rates_[s] = level.valid ? agent_yaws_[s].rate(previous_level_stamp, last_stamp_ + imu_level_time_offset_) :
+        std::numeric_limits<double>::quiet_NaN();
+      if (std::isfinite(agent_rates_[s]) != agent_rate_seen_[s]) {
+        agent_rate_seen_[s] = std::isfinite(agent_rates_[s]);
+        RCLCPP_INFO(get_logger(), agent_rate_seen_[s] ? "agent %zu IMU in use: its yaw rate drives the KF prediction" :
+          "agent %zu IMU not usable (no data, gap, or leveling off): KF runs without it", s + 1);
+      }
     }
+    agent_yaw_rate_ = std::numeric_limits<double>::quiet_NaN();   // set for each track in turn below
     for (auto it = parked_anchors_.begin(); it != parked_anchors_.end();) {
       it->second.age += dt;
       if (level.valid && std::isfinite(imu_yaw_rate)) {
-        it->second.anchor.advance(dt * (imu_yaw_rate + (std::isfinite(agent_yaw_rate_) ? agent_yaw_rate_ : 0.0)));
+        const double own = agent_rates_[it->first];
+        it->second.anchor.advance(dt * (imu_yaw_rate + (std::isfinite(own) ? own : 0.0)));
       }
       if (it->second.age > 60) {it = parked_anchors_.erase(it);} else {++it;}
     }
-    sensor_msgs::msg::PointCloud2 leveled;
     const sensor_msgs::msg::PointCloud2 * input = msg.get();
-    if (level.valid) {
-      leveled = levelCloud(std::move(*msg), level.roll, level.pitch); input = &leveled;
-    } else if (imu_level_enable_) {
+    if (!level.valid && imu_level_enable_) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "IMU unavailable at cloud stamp: raw-cloud fallback");
     }
     if (!output_frame_id_.empty()) {      // every result of this scan carries input->header
-      const_cast<sensor_msgs::msg::PointCloud2 *>(input)->header.frame_id = output_frame_id_;
+      msg->header.frame_id = output_frame_id_;
     }
     geometry_msgs::msg::Vector3Stamped level_msg;
     level_msg.header = input->header;
@@ -737,7 +683,7 @@ private:
     level_msg.vector.y = level.valid ? (level_s * level.roll + level_c * level.pitch) * 180 / M_PI : 0;
     level_msg.vector.z = level.valid ? 1 : 0;
     level_pub_->publish(level_msg);
-    const auto cloud = organizedFromMsg(*input);
+    const auto cloud = organizedScan(*msg, level, photo_prm_.enable);
     if (cloud.valid.empty()) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
         "invalid cloud: point_type:=original with FLOAT32 xyz and UINT16 reflectivity required");
@@ -803,6 +749,71 @@ private:
       tracks_.push_back(std::move(t)); assigned.push_back(c); drop.push_back(false); started.push_back(c);
     }
 
+    // ---- which agent each track is, by the strips on its band (StepBlockResult::agent_id) ----
+    // Five frames one way make a track sure. A track followed without a break stays the block it was,
+    // so once its count is full a reading the other way is a misreading and is left out. Only tracks
+    // close enough to have changed places are read both ways again, and so are two tracks sure of being
+    // the same agent (one of them was read wrongly). A track that comes away from either has to be
+    // read afresh before its count is full.
+    constexpr int kIdSure = 5, kIdMax = 10;
+    for (std::size_t i = 0; i < tracks_.size(); ++i) {
+      if (drop[i]) {continue;}
+      auto & t = tracks_[i];
+      bool contested = false;
+      for (std::size_t j = 0; j < tracks_.size(); ++j) {
+        const auto & o = tracks_[j];
+        if (j == i || drop[j] || o.hits < track_confirm_frames_) {continue;}   // a track yet to last is no neighbour
+        contested = contested || (t.xy - o.xy).norm() < track_id_recheck_range_ ||
+          (std::abs(t.id_votes) >= kIdSure && std::abs(o.id_votes) >= kIdSure && (t.id_votes > 0) == (o.id_votes > 0));
+      }
+      if (t.id_contested && !contested) {t.id_votes = std::clamp(t.id_votes, -kIdSure, kIdSure);}
+      t.id_contested = contested;
+      if (!assigned[i] || !assigned[i]->valid || !assigned[i]->agent_id) {continue;}
+      const int vote = assigned[i]->agent_id == 1 ? 1 : -1;
+      if (!contested && std::abs(t.id_votes) == kIdMax && vote * t.id_votes < 0) {continue;}
+      t.id_votes = std::clamp(t.id_votes + vote, -kIdMax, kIdMax);
+    }
+    // Two agents carry bands. So when one track is sure of its band and just one other lasting track is not
+    // (too far to read, or not read yet), that one is taken as the other agent. Its own band still counts:
+    // once it is sure itself, it is named by that.
+    Track * sure = nullptr, * left = nullptr;
+    int n_sure = 0, n_left = 0, left_was = -1;
+    for (std::size_t i = 0; i < tracks_.size(); ++i) {
+      if (drop[i]) {continue;}
+      auto & t = tracks_[i];
+      const int was = t.agent;
+      t.agent = std::abs(t.id_votes) >= kIdSure ? (t.id_votes > 0 ? 0 : 1) : -1;
+      if (t.agent >= 0) {sure = &t; ++n_sure;} else if (t.hits >= track_confirm_frames_) {left = &t; left_was = was; ++n_left;}
+    }
+    // Not begun while the sure track is coasting: a track that starts then may be the same block found again.
+    if (n_sure == 1 && n_left == 1 && (sure->misses == 0 || left_was == 1 - sure->agent)) {
+      left->agent = 1 - sure->agent;
+      if (left_was != left->agent) {
+        RCLCPP_INFO(get_logger(), "agent %d taken as the one left: the other track is sure of its tape", left->agent + 1);
+      }
+    }
+    for (std::size_t i = 0; i < tracks_.size(); ++i) {
+      auto & t = tracks_[i];
+      const int wanted = t.agent;
+      if (drop[i] || wanted < 0 || t.slot == wanted || wanted >= max_targets_) {continue;}
+      Track * holder = nullptr;
+      for (std::size_t j = 0; j < tracks_.size(); ++j) {if (!drop[j] && tracks_[j].slot == wanted) {holder = &tracks_[j];}}
+      // Two tracks sure of being the same agent: the one already there stays.
+      if (holder && std::abs(holder->id_votes) >= kIdSure && (holder->id_votes > 0 ? 0 : 1) == wanted) {continue;}
+      if (t.confirmed || (holder && holder->confirmed)) {
+        RCLCPP_INFO(get_logger(), holder ? "agent %d and agent %d swapped by their tape" : "agent %d renumbered to agent %d by its tape",
+          t.slot + 1, wanted + 1);
+      }
+      if (holder) {holder->slot = t.slot;}
+      t.slot = wanted;
+      if (!t.confirmed) {   // as when a track starts: the facing parked under the number it now has
+        const auto parked = parked_anchors_.find(wanted);
+        if (parked != parked_anchors_.end() && (t.xy - parked->second.xy).norm() < 0.5) {
+          t.quad_anchor = parked->second.anchor; parked_anchors_.erase(parked);
+        }
+      }
+    }
+
     // ---- per target: ICP, KF, outputs ----
     acc_tape_.clear(); acc_lower_.clear(); acc_upper_.clear(); acc_edges_.clear(); acc_hits_.clear();
     marker_acc_.markers.clear();
@@ -822,14 +833,21 @@ private:
         t.zbase_lock.observe(r, prm_);
         t.prior = r; t.prior_age = 0; t.have_prior = true;
         t.misses = 0;
-        if (++t.hits >= track_confirm_frames_ && !t.confirmed) {
+        // A block whose band can be read is held back until it is read, so that it first appears under its own number.
+        const bool id_pending = (r.agent_id || t.id_votes) && t.agent < 0 &&
+          t.hits < track_confirm_frames_ + 2 * kIdSure;
+        if (++t.hits >= track_confirm_frames_ && !t.confirmed && !id_pending) {
           t.confirmed = true;
           primary_slot = std::min(primary_slot, t.slot);
           geometry_msgs::msg::Point at; at.x = r.cl.x(); at.y = r.cl.y(); output_.point(at);
           RCLCPP_INFO(get_logger(), "agent %d acquired at x=%.2f y=%.2f", t.slot + 1, at.x, at.y);
         }
       } else {++t.misses;}
-      cur_slot_ = t.slot; cur_publish_ = t.confirmed; cur_primary_ = t.confirmed && t.slot == primary_slot;
+      cur_slot_ = t.slot; cur_id_votes_ = t.id_votes; cur_publish_ = t.confirmed; cur_primary_ = t.confirmed && t.slot == primary_slot;
+      // The IMU of the agent this track is: by its band once that is sure or as the one left (Track::agent), by its number where bands
+      // are not read. A track not yet told apart gets none (another robot's turning is worse than none).
+      agent_yaw_rate_ = prm_.tape_pitch_split <= 0 ? agent_rates_[t.slot] :
+        t.agent >= 0 ? agent_rates_[t.agent] : std::numeric_limits<double>::quiet_NaN();
       std::swap(tilt_, t.tilt); std::swap(have_icp_yaw_, t.have_icp_yaw); std::swap(icp_yaw_, t.icp_yaw); std::swap(kf_, t.kf);
       std::swap(quad_count_, t.quad_count); std::swap(yaw_window_, t.yaw_window);
       std::swap(quad_anchor_, t.quad_anchor); std::swap(anchor_gap_, t.anchor_gap);
@@ -905,6 +923,10 @@ private:
       if (icp_enable_) {
         icp_prm_.bands = prm_;
         icp = icpStepBlock(cloud, r, mesh_, fit_faces_, icp_prm_, tilt_, have_icp_yaw_ ? &icp_yaw_ : nullptr);
+        if (icp.threads_missing) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "ICP: could not start all %d threads, running with fewer",
+            icp_prm_.threads);
+        }
         if (icp.quadrant_conflict) {
           RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
             "ICP quadrant conflict: detector k=0 but lowest-cost k=%d (margin=%.3f)", icp.cost_best_k, icp.cost_margin);
@@ -1110,10 +1132,10 @@ private:
       (photo.valid && !icp.ambiguous ? "photo" : "icp")));
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
       "agent=%d valid=%d range=%.2fm tape=%zu above=%zu lower=%zu upper=%zu edges=%zu "
-      "rms=%.2fmm zbase_span=%.2fmm zbase_pinned=%d zbase_coarse=%d margin=%.1f heading=%.1f level=%.3f,%.3f level_valid=%d out=%s%s%s%s%s",
+      "rms=%.2fmm zbase_span=%.2fmm zbase_pinned=%d zbase_coarse=%d margin=%.1f heading=%.1f level=%.3f,%.3f level_valid=%d out=%s id=%d pitch=%.0fmm votes=%+d%s%s%s%s",
       cur_slot_, r.valid, r.cl.norm(), r.tape_count, r.above_count, r.lower_count, r.upper_count,
       r.edge_count, r.rms * 1000.0, r.zbase_span * 1000.0, r.zbase_pinned, r.zbase_coarse, r.margin_deg,
-      r.yaw_h * 180.0 / M_PI, level_msg.vector.x, level_msg.vector.y, level.valid, output_frame_.c_str(), timing, icp_log, kf_log, photo_log);
+      r.yaw_h * 180.0 / M_PI, level_msg.vector.x, level_msg.vector.y, level.valid, output_frame_.c_str(), r.agent_id, r.tape_pitch * 1000.0, cur_id_votes_, timing, icp_log, kf_log, photo_log);
     return filtered;
   }
 
@@ -1125,11 +1147,12 @@ private:
   double imu_level_max_age_ = 0.5, imu_level_time_offset_ = 0.05, imu_level_kf_accel_std_ = 2;
   std::chrono::steady_clock::time_point last_imu_received_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr agent_imu_sub_;
-  AgentYawHistory agent_yaw_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr> agent_imu_subs_;   // by agent, agent 1 first
+  std::vector<AgentYawHistory> agent_yaws_;
+  std::vector<double> agent_rates_;   // yaw rate of each agent over this scan, NaN when not usable
   double agent_imu_max_gap_ = 0.1;
   double agent_yaw_rate_ = std::numeric_limits<double>::quiet_NaN();   // this scan, NaN when not usable
-  bool agent_rate_seen_ = false;
+  std::vector<bool> agent_rate_seen_;
   double agent_yaw_outlier_deg_ = 4.0;
   int agent_yaw_rebase_frames_ = 50;   // lidar headings that agree with each other, not with the gyros, before they win
   YawOutlierWindow yaw_window_;      // of the target being processed (swapped like kf_)
@@ -1168,7 +1191,10 @@ private:
   // Everything that belongs to one tracked target.
   struct Track
   {
-    int slot = -1;                 // topic slot, fixed for the life of the track
+    int slot = -1;                 // topic slot: kept for the life of the track unless its band says it is the other agent
+    int agent = -1;                // 0: agent 1, 1: agent 2 (by its own band, or the one left when the other track is sure), -1: not told apart
+    int id_votes = 0;              // + each frame the band read as that of agent 1, - as that of agent 2 (saturating)
+    bool id_contested = false;     // last frame its band was read both ways: a track close by, or one sure of the same agent
     std::uint64_t born = 0;        // creation order, to decide which of two duplicates is newer
     int hits = 0, misses = 0;      // valid detections so far / consecutive frames without one
     bool confirmed = false;        // seen track_confirm_frames times: outputs are published
@@ -1193,7 +1219,8 @@ private:
   int track_confirm_frames_ = 3;   // valid detections before a new target is output
   int track_drop_frames_ = 10;     // consecutive missed frames before a target is given up
   double track_min_separation_ = 0.15;   // [m] two detections closer than this are the same block
-  int cur_slot_ = 0;
+  double track_id_recheck_range_ = 0.4;  // [m] tracks closer together than this may have changed places: their bands are read again
+  int cur_slot_ = 0, cur_id_votes_ = 0;
   bool cur_publish_ = false, cur_primary_ = false;
   Cloud acc_tape_, acc_lower_, acc_upper_, acc_edges_, acc_hits_;
   visualization_msgs::msg::MarkerArray marker_acc_;

@@ -19,6 +19,7 @@ struct Target
   double x, y, yaw;
   double bottom = -0.40;
   double upper_height = 0.08;
+  double strip_deg = 0, strip_dark_deg = 0;   // dark strips on the reflective band: one every strip_deg, this wide
 };
 
 // Slab intersection in the box's own frame, including its horizontal faces.
@@ -94,7 +95,9 @@ oc::OrganizedCloud sample(const std::vector<Target> & targets,
       if (floor && ray.z() < 0) {consider(-0.75 / ray.z(), 30);}
       if (ceiling && ray.z() > 0) {consider(2.1 / ray.z(), 30);}
       for (const auto & t : targets) {
-        consider(cylinderHit(ray, t), 200);
+        const double band = cylinderHit(ray, t);
+        const double around = std::atan2(band * ray.y() - t.y, band * ray.x() - t.x) * 180 / pi + 720;
+        consider(band, t.strip_deg > 0 && std::isfinite(band) && std::fmod(around, t.strip_deg) < t.strip_dark_deg ? 40 : 200);
         consider(boxHit(ray, t.x, t.y, t.yaw, 0.115, t.bottom + 0.05, 0.10), 45);
         if (t.upper_height > 0) {
           consider(boxHit(ray, t.x + 0.027 * std::cos(t.yaw),
@@ -721,4 +724,30 @@ TEST(StepBlockDetect, WallBehindAtUpperBoxHeightIsNotTheUpperBox)
   ASSERT_TRUE(result.valid) << result.verdict;
   EXPECT_TRUE(result.step_found);   // found on the second look, inside the outline
   EXPECT_LT((result.cl - Eigen::Vector2d(target.x, target.y)).norm(), 0.006);
+}
+
+TEST(StepBlockDetect, TellsTheAgentsApartByTheStripsOnTheBand)
+{
+  // 2026-12-21: dark strips every 20 deg on the reflective band of agent 1, every 45 deg on that of agent 2.
+  oc::StepBlockParams p;
+  p.tape_pitch_split = 0.045;
+  auto fine = targetAt(1.0), coarse = targetAt(1.0);
+  fine.strip_deg = 20; fine.strip_dark_deg = 10;
+  coarse.strip_deg = 45; coarse.strip_dark_deg = 20;
+  for (double range : {0.5, 1.0}) {
+    SCOPED_TRACE(range);
+    for (auto * t : {&fine, &coarse}) {t->x = targetAt(range).x; t->y = targetAt(range).y;}
+    const auto a = oc::detectStepBlock(sample({fine}), p);
+    const auto b = oc::detectStepBlock(sample({coarse}), p);
+    const auto plain = oc::detectStepBlock(sample({targetAt(range)}), p);
+    ASSERT_TRUE(a.valid) << a.verdict;
+    ASSERT_TRUE(b.valid) << b.verdict;
+    ASSERT_TRUE(plain.valid) << plain.verdict;
+    EXPECT_EQ(a.agent_id, 1) << a.tape_blocks << " stretches, " << a.tape_pitch;
+    EXPECT_EQ(b.agent_id, 2) << b.tape_blocks << " stretches, " << b.tape_pitch;
+    EXPECT_EQ(plain.agent_id, 1) << plain.tape_blocks << " stretches, " << plain.tape_pitch;   // unbroken: agent 1 looks so from afar
+  }
+  EXPECT_EQ(oc::detectStepBlock(sample({fine})).agent_id, 0);   // off unless asked for
+  p.tape_pitch_max_range = 0.8;
+  EXPECT_EQ(oc::detectStepBlock(sample({fine}), p).agent_id, 0);   // too far to read the strips
 }

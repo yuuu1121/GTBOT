@@ -75,8 +75,17 @@ class PlatformPerception(Node):
                      # solo: 실물 1대 시험. 검출은 agent1 트랙에만 붙이고(번호가 바뀌지 않는다),
                      # agent2·3 은 자기 목표 자리에 정지해 있는 가상 로봇으로 발행한다.
                      ('solo', False),
+                     # real_agents: 실물 번호('12' = agent1·2, 나머지는 가상). 빈 값이면 solo 가 정한다(true='1', false='123').
+                     ('real_agents', ''),
                      # step_yaw_offset(input_mode='step'): 스텝블록 yaw 0° 와 로봇 전방의 장착 각 [rad] — 캘리브레이션
                      ('step_yaw_offset', 0.0),
+                     # step_yaw_offset_2: agent2 에만 더하는 장착 각 [rad]. agent2 는 추진기 축 배정이 agent1 과 달라
+                     # (surge=ch3·4) 선체 전방이 블록 기준으로 돌아가 있을 수 있다. 0 = agent1 과 같음.
+                     ('step_yaw_offset_2', 0.0),
+                     # step_meas_max_age: 실측(pose_icp)이 이 시간[s] 넘게 없으면 pose_kf 를 버린다. 0 = 끔(종전 동작).
+                     # 검출기는 블록을 놓쳐도 track_drop_frames 동안 등속 예측을 pose_kf 로 계속 내는데, 그걸 실측으로
+                     # 받으면 로봇이 타겟을 지나쳐 달아나는 허상을 쫓는다(2026-12-23 실측: 9 s 간 0.36 m/s 로 외삽).
+                     ('step_meas_max_age', 0.0),
                      # det_dropout: 프레임별 검출 누락 확률. 젖은 판·수면 반사·큰
                      # 입사각으로 재귀반사가 죽는 실기 현상의 대리. 검출 자체를 버리므로
                      # 하류(트랙 재획득·KF 외삽·valid)가 실제와 같은 경로로 반응한다.
@@ -101,7 +110,14 @@ class PlatformPerception(Node):
         self.gate = p('track_gate')
         self.lidar_yaw_bias = float(p('lidar_yaw_bias'))
         self.imu_yaw_sign = float(p('imu_yaw_sign'))
-        self.n_trk = 1 if p('solo') else 3
+        real = str(p('real_agents')) or ('1' if p('solo') else '123')
+        if not set(real) <= set('123'):
+            raise ValueError(f"real_agents='{real}': 1~3 숫자만 이어 쓴다(예: 12)")
+        self.real = sorted({int(c) - 1 for c in real})   # 실물 로봇 인덱스
+        self.n_trk = len(self.real)
+        # boxes·points 연관은 앞에서부터 n_trk 대만 다룬다. 건너뛰어 고르는 것은 번호가 붙어 나오는 step 만.
+        if p('input_mode') != 'step' and self.real != list(range(self.n_trk)):
+            raise ValueError(f"real_agents='{real}' 는 input_mode:=step 에서만 된다")
         self.hold = False                               # solo 에서 한 번 잡은 뒤: 먼 검출로 건너뛰지 않음
         self.det_dropout = float(p('det_dropout'))
         self.drop_rng = np.random.default_rng(int(p('dropout_seed')))
@@ -137,12 +153,19 @@ class PlatformPerception(Node):
             # yaw 에 180° 모호성이 없다. 반사판 상자는 주변 반사체와 섞이고 실물 로봇에서 자주 끊긴다.
             from geometry_msgs.msg import PoseWithCovarianceStamped
             from rclpy.qos import qos_profile_sensor_data
-            self.step_yaw_offset = float(p('step_yaw_offset'))
+            self.step_yaw_offset = [float(p('step_yaw_offset'))] * 3   # 로봇별
+            self.step_yaw_offset[1] += float(p('step_yaw_offset_2'))
             self.step = [None] * 3                      # k -> (msg, 수신 시각)
-            for k in range(self.n_trk):
+            self.step_meas_max_age = float(p('step_meas_max_age'))
+            self.step_icp_t = [-1e9] * 3                # k -> 마지막 실측(pose_icp) 수신 시각
+            for k in self.real:
                 self.create_subscription(
                     PoseWithCovarianceStamped, f'/step_block/agent_{k + 1}/pose_kf',
                     lambda m, k=k: self.step.__setitem__(k, (m, self.get_clock().now().nanoseconds * 1e-9)),
+                    qos_profile_sensor_data)
+                self.create_subscription(
+                    PoseWithCovarianceStamped, f'/step_block/agent_{k + 1}/pose_icp',
+                    lambda m, k=k: self.step_icp_t.__setitem__(k, self.get_clock().now().nanoseconds * 1e-9),
                     qos_profile_sensor_data)
             self.create_timer(0.1, self.on_step)
         elif self.input_mode == 'points':
@@ -185,14 +208,16 @@ class PlatformPerception(Node):
     def on_step(self):
         t = self.get_clock().now().nanoseconds * 1e-9
         out = [None] * 3
-        for k in range(self.n_trk):
+        for k in self.real:
             if self.step[k] is None or t - self.step[k][1] > 0.5:
                 continue
+            if self.step_meas_max_age > 0.0 and t - self.step_icp_t[k] > self.step_meas_max_age:
+                continue                                # 실측 없는 예측값 — 무효로 내보내 로봇이 멈추게 한다
             ps = self.step[k][0].pose.pose
             # pose_kf 는 base_link = os_lidar 를 z 로 180° 돌린 프레임(gtbot_web lidar_to_robot_180 과 같은 관계)
             xy, _h = lidar_to_world(np.array([[-ps.position.x, -ps.position.y, 0.0]]), self.yaw_p, self.z_off)
             q = ps.orientation
-            yaw_flu = yaw_of(q.x, q.y, q.z, q.w) + np.pi + self.step_yaw_offset
+            yaw_flu = yaw_of(q.x, q.y, q.z, q.w) + np.pi + self.step_yaw_offset[k]
             out[k] = (xy[0], wrap(self.yaw_p - yaw_flu), True)   # FLU y 미러: θ→−θ
         self._publish(out, t)
 
@@ -341,7 +366,7 @@ class PlatformPerception(Node):
 
     def _publish(self, out, t):
         for k, pub in enumerate(self.pubs):
-            if k >= self.n_trk:                         # solo: 자리에 선 가상 로봇(플랫폼을 향함)
+            if k not in self.real:                      # 가상 로봇: 자리에 서서 플랫폼을 향함
                 x, y = OFFSETS[k]
                 pub.publish(Float64MultiArray(
                     data=[float(x), float(y), 0.0, 0.0, float(np.arctan2(-y, -x)), 1.0]))

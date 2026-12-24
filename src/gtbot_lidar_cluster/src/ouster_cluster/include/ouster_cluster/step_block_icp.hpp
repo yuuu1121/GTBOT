@@ -7,9 +7,12 @@
 #include <Eigen/LU>
 #include <map>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include "ouster_cluster/step_block_detect.hpp"
 
@@ -88,6 +91,7 @@ struct StepBlockIcpParams
   double edge_lambda_row = 0.5, edge_L_row = 1, edge_alpha0_deg = 50;
   double huber_delta = 2.5, tilt_process_std_deg = 0.1, ambiguity_margin = 0.15;
   int min_hits = 12, max_iter = 12;
+  int threads = 1;   // threads that share the hypothesis solves (at most 4 at a time); same result for any value
   int cov_model = 0;  // 0: legacy posterior (default), 1: experimental row/column covariance.
   // 12 uniformly spread lower-face points at 2.7 m: H_yaw / 4 (rad^-2).
   double silhouette_gate = 0.05, yaw_info_min = 0.115 * 0.115 / (4 * 0.0041 * 0.0041);
@@ -168,6 +172,7 @@ struct StepBlockIcpResult
   std::string verdict = "not run";
   StepBlockIcpDiagnostic diagnostics;
   std::vector<int> hit_idx;
+  bool threads_missing = false;   // a solve thread could not be started; the others did its share
   double yaw_posterior_std_deg = 0;
   double cov_legacy_yaw_std_deg = 0, cov_row_yaw_std_deg = 0, cov_col_yaw_std_deg = 0;
   int cov_rows = 0, cov_cols = 0;
@@ -813,6 +818,32 @@ inline Mat5 clusterCovariance(const Mat5 & nominal, const Mat5 & excess)
   const Mat5 result = nominal + square_root * positive * square_root;
   return 0.5 * (result + result.transpose());
 }
+
+// job(0..n-1), each once, on up to `threads` threads including the caller. The threads live for this call only, so
+// none is left to idle or spin between scans; starting them costs far less than one solve. Every started thread is
+// joined before this returns or throws (the exception of the lowest job, as a serial loop would).
+// False: not all threads could be started; the rest, at least the caller, ran all jobs.
+template<class Job>
+bool parallelFor(int n, int threads, const Job & job)
+{
+  std::atomic<int> next{0};
+  std::vector<std::exception_ptr> errors(n);
+  const auto work = [&]() {
+      for (int i = next++; i < n; i = next++) {
+        try {job(i);} catch (...) {errors[i] = std::current_exception();}
+      }
+    };
+  std::vector<std::thread> helpers;
+  helpers.reserve(n);
+  bool all_started = true;
+  try {
+    for (int t = 1; t < std::min(threads, n); ++t) {helpers.emplace_back(work);}
+  } catch (const std::exception &) {all_started = false;}
+  work();
+  for (auto & helper : helpers) {helper.join();}
+  for (const auto & error : errors) {if (error) {std::rethrow_exception(error);}}
+  return all_started;
+}
 }  // namespace step_icp
 
 inline StepBlockIcpResult icpStepBlock(const OrganizedCloud & cloud, const StepBlockResult & detection,
@@ -937,8 +968,16 @@ inline StepBlockIcpResult icpStepBlock(const OrganizedCloud & cloud, const StepB
   costs.fill(std::numeric_limits<double>::infinity());
   int diagnostic_pass = 0;
   std::array<double, 4> rescue_offsets{};
+  struct Solve
+  {
+    int k = 0, iterations = 0, rejected_trials = 0;
+    double rescue_deg = 0, cost = 0;
+    Vec5 x; Evaluation e;
+    StepBlockHypothesisDiagnostic attempt;
+  };
+  // Writes nothing outside its own result, so solves may run side by side.
   const auto solve_hypothesis = [&](int k, double rescue_deg) {
-    int used_iterations = 0;
+    Solve out; out.k = k; out.rescue_deg = rescue_deg;
     Vec5 x = starts[k]; x[4] += rescue_deg * M_PI / 180;
     // Reset an infeasible seed to the fixed support normal, never clamp a fitted pose.
     if (p.support_tilt_enable && !frozen && !withinSupport(x)) {
@@ -949,14 +988,14 @@ inline StepBlockIcpResult icpStepBlock(const OrganizedCloud & cloud, const StepB
     auto weights = weights_at(x);
     auto e = evaluate(rays, mesh, faces, edges, x, z, fit_params, face_scale, bracket_scale,
       &brackets, &triangles, nullptr, nullptr, weights_ptr(weights));
-    StepBlockHypothesisDiagnostic attempt;
+    auto & attempt = out.attempt;
     if (p.collect_diagnostics) {
       attempt.pass = diagnostic_pass; attempt.k = k; attempt.rescue_deg = rescue_deg;
       attempt.initial_prior = priorCost(x); attempt.initial_cost = e.cost + attempt.initial_prior;
     }
     double lambda = 1e-3;
     for (int it = 0; it < p.max_iter; ++it) {
-      ++used_iterations;
+      ++out.iterations;
       Mat5 h = e.H; Vec5 g = e.g;
       h.block<2, 2>(2, 2) += info; g.segment<2>(2) += info * (x.segment<2>(2) - prior_mean);
       if (p.support_tilt_enable) {
@@ -979,7 +1018,7 @@ inline StepBlockIcpResult icpStepBlock(const OrganizedCloud & cloud, const StepB
         delta /= scale;
         const Vec5 trial = x + delta;
         if (!withinSupport(trial)) {
-          if (p.collect_diagnostics) {++diagnostic.rejected_trials;}
+          ++out.rejected_trials;
           lambda *= 10; continue;
         }
         auto next = evaluate(rays, mesh, faces, edges, trial, z, fit_params, face_scale, bracket_scale,
@@ -1003,20 +1042,37 @@ inline StepBlockIcpResult icpStepBlock(const OrganizedCloud & cloud, const StepB
       attempt.eligible = withinSupport(x);
       attempt.final_cost = cost; attempt.final_prior = priorCost(x);
       attempt.roll_deg = x[2] * 180 / M_PI; attempt.pitch_deg = x[3] * 180 / M_PI;
-      diagnostic.hypotheses.push_back(attempt);
+    }
+    out.x = x; out.e = std::move(e); out.cost = cost;
+    return out;
+  };
+  const auto keep = [&](Solve s) {
+    if (p.collect_diagnostics) {
+      diagnostic.rejected_trials += s.rejected_trials; diagnostic.hypotheses.push_back(s.attempt);
     }
     // Retain the actual pose/evaluation for an infeasible frozen seed so the verdict can explain it.
-    if (cost < costs[k] || (p.support_tilt_enable && rescue_deg == 0)) {
-      rescue_offsets[k] = rescue_deg;
-      solutions[k] = x; evaluations[k] = std::move(e); costs[k] = cost; iterations[k] = used_iterations;
+    if (s.cost < costs[s.k] || (p.support_tilt_enable && s.rescue_deg == 0)) {
+      rescue_offsets[s.k] = s.rescue_deg;
+      solutions[s.k] = s.x; evaluations[s.k] = std::move(s.e); costs[s.k] = s.cost; iterations[s.k] = s.iterations;
     }
   };
+  const auto solve_all = [&](const std::array<std::pair<int, double>, 4> & jobs) {
+      if (p.threads <= 1) {
+        for (const auto & [k, rescue_deg] : jobs) {keep(solve_hypothesis(k, rescue_deg));}
+        return;
+      }
+      std::array<Solve, 4> solved;
+      if (!parallelFor(4, p.threads, [&](int i) {solved[i] = solve_hypothesis(jobs[i].first, jobs[i].second);})) {
+        result.threads_missing = true;
+      }
+      for (auto & one : solved) {keep(std::move(one));}
+    };
   const auto solve_pass = [&](bool rescue) {
       costs.fill(std::numeric_limits<double>::infinity());
-      for (int k = 0; k < 4; ++k) {solve_hypothesis(k, 0);}
+      solve_all({{{0, 0.0}, {1, 0.0}, {2, 0.0}, {3, 0.0}}});
       const int best = static_cast<int>(std::min_element(costs.begin(), costs.end()) - costs.begin());
       const int rescue_k = detector_quadrant ? 0 : best;
-      if (rescue) {for (double offset : {-6.0, 6.0, -12.0, 12.0}) {solve_hypothesis(rescue_k, offset);}}
+      if (rescue) {solve_all({{{rescue_k, -6.0}, {rescue_k, 6.0}, {rescue_k, -12.0}, {rescue_k, 12.0}}});}
     };
   solve_pass(true);
   const int reference = detector_quadrant ? 0 :

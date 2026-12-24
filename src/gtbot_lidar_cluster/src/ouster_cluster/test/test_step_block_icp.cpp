@@ -1,3 +1,4 @@
+#include <sys/resource.h>
 #include <gtest/gtest.h>
 #include <random>
 #include <iostream>
@@ -676,6 +677,61 @@ TEST(StepBlockIcp, OptionalDiagnosticsPreserveFit)
   EXPECT_EQ(hits, diagnostic.n_hit);
 }
 
+TEST(StepBlockIcp, ThreadCountDoesNotChangeTheResult)
+{
+  for (double yaw : {0.0, 20.0, 45.0}) {
+    const auto scene = sample(1.5, yaw * rad, .004, 3);
+    oc::StepBlockIcpParams params; params.quadrant_mode = "cost"; params.collect_diagnostics = true;
+    oc::TiltPrior serial_tilt;
+    const auto serial = oc::icpStepBlock(scene.cloud, scene.detection, mesh, faces, params, serial_tilt);
+    ASSERT_EQ(serial.diagnostics.hypotheses.size(), 12u);
+    for (int threads : {2, 3, 4, 9}) {
+      params.threads = threads; oc::TiltPrior tilt;
+      const auto r = oc::icpStepBlock(scene.cloud, scene.detection, mesh, faces, params, tilt);
+      EXPECT_EQ(r.verdict, serial.verdict); EXPECT_EQ(r.k, serial.k); EXPECT_EQ(r.iterations, serial.iterations);
+      EXPECT_EQ(r.t, serial.t); EXPECT_EQ(r.roll, serial.roll); EXPECT_EQ(r.pitch, serial.pitch); EXPECT_EQ(r.yaw, serial.yaw);
+      EXPECT_EQ(r.cost, serial.cost); EXPECT_EQ(r.cost_margin, serial.cost_margin); EXPECT_EQ(r.cov, serial.cov);
+      EXPECT_EQ(r.hit_idx, serial.hit_idx); EXPECT_EQ(tilt.mean, serial_tilt.mean); EXPECT_EQ(tilt.cov, serial_tilt.cov);
+      EXPECT_EQ(r.diagnostics.rejected_trials, serial.diagnostics.rejected_trials);
+      ASSERT_EQ(r.diagnostics.hypotheses.size(), 12u);
+      for (std::size_t i = 0; i < 12; ++i) {
+        const auto & a = r.diagnostics.hypotheses[i]; const auto & b = serial.diagnostics.hypotheses[i];
+        EXPECT_EQ(a.k, b.k); EXPECT_EQ(a.rescue_deg, b.rescue_deg); EXPECT_EQ(a.final_cost, b.final_cost);
+      }
+    }
+  }
+}
+TEST(StepBlockIcp, ThreadsThatCannotStartDoNotChangeTheResult)
+{
+  const auto scene = sample(1.5, 20 * rad, .004, 3);
+  oc::StepBlockIcpParams params; params.quadrant_mode = "cost";
+  oc::TiltPrior serial_tilt, tilt;
+  const auto serial = oc::icpStepBlock(scene.cloud, scene.detection, mesh, faces, params, serial_tilt);
+  EXPECT_FALSE(serial.threads_missing);
+  // This process may start no further thread (the limit is per process; root is exempt).
+  rlimit before; ASSERT_EQ(getrlimit(RLIMIT_NPROC, &before), 0);
+  rlimit none = before; none.rlim_cur = 0; ASSERT_EQ(setrlimit(RLIMIT_NPROC, &none), 0);
+  EXPECT_THROW(std::thread([] {}).join(), std::system_error);
+  params.threads = 4;
+  const auto r = oc::icpStepBlock(scene.cloud, scene.detection, mesh, faces, params, tilt);
+  ASSERT_EQ(setrlimit(RLIMIT_NPROC, &before), 0);
+  EXPECT_TRUE(r.threads_missing);
+  EXPECT_EQ(r.verdict, serial.verdict); EXPECT_EQ(r.k, serial.k); EXPECT_EQ(r.iterations, serial.iterations);
+  EXPECT_EQ(r.t, serial.t); EXPECT_EQ(r.roll, serial.roll); EXPECT_EQ(r.pitch, serial.pitch); EXPECT_EQ(r.yaw, serial.yaw);
+  EXPECT_EQ(r.cost, serial.cost); EXPECT_EQ(r.cost_margin, serial.cost_margin); EXPECT_EQ(r.cov, serial.cov);
+  EXPECT_EQ(r.hit_idx, serial.hit_idx); EXPECT_EQ(tilt.mean, serial_tilt.mean); EXPECT_EQ(tilt.cov, serial_tilt.cov);
+}
+TEST(StepBlockIcp, ThrowingJobIsReportedAfterAllThreadsAreJoined)
+{
+  for (int threads : {1, 2, 4}) {
+    std::array<int, 4> ran{};
+    try {
+      si::parallelFor(4, threads, [&](int i) {ran[i] = 1; if (i > 0) {throw std::runtime_error(std::to_string(i));}});
+      ADD_FAILURE() << "no exception";
+    } catch (const std::runtime_error & e) {EXPECT_STREQ(e.what(), "1");}
+    EXPECT_EQ(ran, (std::array<int, 4>{1, 1, 1, 1}));
+  }
+}
 TEST(StepBlockIcp, SyntheticBracketTruthLiesInsideObservedRays)
 {
   for (double range : {1.8, 2.0, 2.7}) {

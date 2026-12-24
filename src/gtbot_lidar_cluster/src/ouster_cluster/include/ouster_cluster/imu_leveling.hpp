@@ -175,6 +175,26 @@ private:
   std::deque<Sample> history_;
 };
 
+inline Eigen::Matrix3f levelRotation(double roll, double pitch)
+{
+  // Sensor attitude is R_y(pitch) R_x(roll): this is the inverse of the
+  // level-to-sensor tilt, mapping measured upward gravity onto +z (yaw=0).
+  return (Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+    Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix().cast<float>();
+}
+
+// Rotates one point in place. False: not a return (NaN or all zero), left as it is.
+inline bool levelPoint(const Eigen::Matrix3f & rotation, float & x, float & y, float & z)
+{
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+    (x == 0 && y == 0 && z == 0)) {return false;}
+  const float nx = rotation(0, 0) * x + rotation(0, 1) * y + rotation(0, 2) * z;
+  const float ny = rotation(1, 0) * x + rotation(1, 1) * y + rotation(1, 2) * z;
+  const float nz = rotation(2, 0) * x + rotation(2, 1) * y + rotation(2, 2) * z;
+  x = nx; y = ny; z = nz;
+  return true;
+}
+
 inline sensor_msgs::msg::PointCloud2 levelCloud(
   sensor_msgs::msg::PointCloud2 out, double roll, double pitch)
 {
@@ -194,10 +214,7 @@ inline sensor_msgs::msg::PointCloud2 levelCloud(
     static_cast<std::size_t>(cloud.row_step) * cloud.height > cloud.data.size()) {return out;}
   const uint16_t probe = 1;
   const bool swap = cloud.is_bigendian != (*reinterpret_cast<const uint8_t *>(&probe) == 0);
-  // Sensor attitude is R_y(pitch) R_x(roll): this is the inverse of the
-  // level-to-sensor tilt, mapping measured upward gravity onto +z (yaw=0).
-  const Eigen::Matrix3f rotation = (Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
-    Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix().cast<float>();
+  const Eigen::Matrix3f rotation = levelRotation(roll, pitch);
   if (!swap) {
     // Common native-endian path: explicit scalar loads avoid per-component
     // byte-array construction in the 262144-point scan loop.
@@ -208,14 +225,10 @@ inline sensor_msgs::msg::PointCloud2 levelCloud(
         std::memcpy(&x, base + offsets[0], 4);
         std::memcpy(&y, base + offsets[1], 4);
         std::memcpy(&z, base + offsets[2], 4);
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-          (x == 0 && y == 0 && z == 0)) {continue;}
-        const float nx = rotation(0, 0) * x + rotation(0, 1) * y + rotation(0, 2) * z;
-        const float ny = rotation(1, 0) * x + rotation(1, 1) * y + rotation(1, 2) * z;
-        const float nz = rotation(2, 0) * x + rotation(2, 1) * y + rotation(2, 2) * z;
-        std::memcpy(base + offsets[0], &nx, 4);
-        std::memcpy(base + offsets[1], &ny, 4);
-        std::memcpy(base + offsets[2], &nz, 4);
+        if (!levelPoint(rotation, x, y, z)) {continue;}
+        std::memcpy(base + offsets[0], &x, 4);
+        std::memcpy(base + offsets[1], &y, 4);
+        std::memcpy(base + offsets[2], &z, 4);
       }
     }
     return out;

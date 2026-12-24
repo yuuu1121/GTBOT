@@ -23,90 +23,9 @@
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
-#include "ouster_cluster/ouster_convert.hpp"
 #include "ouster_cluster/step_block_kf.hpp"
 #include "ouster_cluster/step_block_photo.hpp"
-
-namespace ouster_cluster
-{
-// ponytail: Keep this local converter identical to the node until a shared ROS
-// bridge is authorized; the detector header remains independent of ROS types.
-static OrganizedCloud organizedFromMsg(const sensor_msgs::msg::PointCloud2 & msg)
-{
-  OrganizedCloud out;
-  using Field = sensor_msgs::msg::PointField;
-  if (fieldDatatype(msg, "x") != Field::FLOAT32 ||
-    fieldDatatype(msg, "y") != Field::FLOAT32 ||
-    fieldDatatype(msg, "z") != Field::FLOAT32 ||
-    fieldDatatype(msg, "reflectivity") != Field::UINT16 ||
-    msg.width == 0 || msg.height == 0 || msg.point_step == 0)
-  {
-    return out;
-  }
-  const std::size_t row_bytes = static_cast<std::size_t>(msg.width) * msg.point_step;
-  if (msg.row_step < row_bytes ||
-    static_cast<std::size_t>(msg.row_step) * msg.height > msg.data.size())
-  {
-    return out;
-  }
-  for (const auto & field : msg.fields) {
-    if ((field.name == "x" || field.name == "y" || field.name == "z") &&
-      static_cast<std::size_t>(field.offset) + sizeof(float) > msg.point_step)
-    {
-      return out;
-    }
-    if (field.name == "reflectivity" &&
-      static_cast<std::size_t>(field.offset) + sizeof(uint16_t) > msg.point_step)
-    {
-      return out;
-    }
-  }
-  sensor_msgs::msg::PointCloud2 packed;
-  const sensor_msgs::msg::PointCloud2 * source = &msg;
-  const uint16_t endian_probe = 1;
-  const bool host_big = *reinterpret_cast<const uint8_t *>(&endian_probe) == 0;
-  if (msg.row_step != row_bytes || msg.is_bigendian != host_big) {
-    packed = msg;
-    packed.row_step = static_cast<uint32_t>(row_bytes);
-    packed.data.resize(row_bytes * msg.height);
-    for (std::size_t row = 0; row < msg.height; ++row) {
-      std::copy_n(msg.data.begin() + row * msg.row_step, row_bytes,
-        packed.data.begin() + row * row_bytes);
-    }
-    if (msg.is_bigendian != host_big) {
-      for (std::size_t i = 0; i < static_cast<std::size_t>(msg.width) * msg.height; ++i) {
-        for (const auto & field : msg.fields) {
-          const std::size_t bytes = field.name == "reflectivity" ? 2 :
-            ((field.name == "x" || field.name == "y" || field.name == "z") ? 4 : 0);
-          if (bytes != 0) {
-            auto first = packed.data.begin() + i * msg.point_step + field.offset;
-            std::reverse(first, first + bytes);
-          }
-        }
-      }
-      packed.is_bigendian = host_big;
-    }
-    source = &packed;
-  }
-  out.width = static_cast<int>(msg.width);
-  out.height = static_cast<int>(msg.height);
-  const std::size_t n = static_cast<std::size_t>(msg.width) * msg.height;
-  out.x.resize(n); out.y.resize(n); out.z.resize(n);
-  out.refl.resize(n); out.range.resize(n); out.valid.resize(n);
-  sensor_msgs::PointCloud2ConstIterator<float> x(*source, "x"), y(*source, "y"),
-    z(*source, "z");
-  sensor_msgs::PointCloud2ConstIterator<uint16_t> refl(*source, "reflectivity");
-  for (std::size_t i = 0; i < n; ++i, ++x, ++y, ++z, ++refl) {
-    out.x[i] = *x; out.y[i] = *y; out.z[i] = *z;
-    out.refl[i] = static_cast<float>(*refl);
-    out.range[i] = std::sqrt(*x * *x + *y * *y + *z * *z);
-    out.valid[i] = std::isfinite(*x) && std::isfinite(*y) && std::isfinite(*z) &&
-      out.range[i] > 0.0f;
-  }
-  return out;
-}
-
-}  // namespace ouster_cluster
+#include "ouster_cluster/step_block_scan.hpp"
 
 namespace
 {
@@ -214,6 +133,9 @@ void parameter(Options & options, const std::string & key, const std::string & v
     {"ring_narrow_ratio", &p.ring_narrow_ratio},
     {"lower_footprint_tol", &p.lower_footprint_tol},
     {"upper_outline_tol", &p.upper_outline_tol},
+    {"tape_pitch_split", &p.tape_pitch_split},
+    {"tape_pitch_max_range", &p.tape_pitch_max_range},
+    {"tape_strip_depth", &p.tape_strip_depth},
     {"ring_stray_gap", &p.ring_stray_gap},
     {"upper_ring_width_max", &p.upper_ring_width_max},
     {"gate_offset_min", &p.gate_offset_min},
@@ -235,6 +157,7 @@ void parameter(Options & options, const std::string & key, const std::string & v
     {"photo_min_face_cols", &options.photo_params.min_face_cols},
     {"photo_trim_cols", &options.photo_params.trim_cols},
     {"icp_cov_model", &options.icp_params.cov_model},
+    {"icp_threads", &options.icp_params.threads},
     {"kf_reset_frames", &options.kf_params.reset_frames},
     {"anchor_min_points", &p.anchor_min_points},
     {"edge_mode", &p.edge_mode},
@@ -467,17 +390,18 @@ std::size_t forEachFrame(const Options & options, Callback callback)
     previous_level_stamp = stamp;
     auto level = level_filter.at(stamp);
     level.valid = options.imu_level_enable && level.valid;
-    double level_us = 0, level_cpu_us = 0;
-    if (level.valid) {
+    double level_us = 0, level_cpu_us = 0;   // leveling and filling the detector arrays, one pass
+    oc::OrganizedCloud cloud;
+    {
       const auto start = std::chrono::steady_clock::now();
       timespec cpu_start{}, cpu_end{};
       clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
-      message = oc::levelCloud(std::move(message), level.roll, level.pitch);
+      cloud = oc::organizedScan(message, level, options.photo_params.enable);
       clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end);
       level_cpu_us = (cpu_end.tv_sec - cpu_start.tv_sec) * 1e6 + (cpu_end.tv_nsec - cpu_start.tv_nsec) * 1e-3;
       level_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
     }
-    callback(frame++, message, (stored->recv_timestamp - bag_start) * 1e-9, level, level_us, level_cpu_us, imu_yaw_rate);
+    callback(frame++, message, cloud, (stored->recv_timestamp - bag_start) * 1e-9, level, level_us, level_cpu_us, imu_yaw_rate);
   }
   return frame;
 }
@@ -751,14 +675,13 @@ int evaluate(const Options & options)
   std::vector<double> photo_runtime, level_runtime;
   std::size_t level_valid = 0;
   bool last_level_valid = false;
-  const auto frames = forEachFrame(options, [&](std::size_t frame, const Message & message, double elapsed, const oc::ImuLevel & level, double level_us, double level_cpu_us, double imu_yaw_rate) {
+  const auto frames = forEachFrame(options, [&](std::size_t frame, const Message & message, const oc::OrganizedCloud & cloud, double elapsed, const oc::ImuLevel & level, double level_us, double level_cpu_us, double imu_yaw_rate) {
       if (level.valid != last_level_valid) {
         have_prior = false; prior_age = 0; tilt = {}; have_yaw = false;
         lock = {}; last_stamp = 0; kf.reset();
       }
       last_level_valid = level.valid;
       if (level.valid) {++level_valid; level_runtime.push_back(level_us);}
-      const auto cloud = oc::organizedFromMsg(message);
       if (have_prior && prior_age < std::numeric_limits<int>::max()) {++prior_age;}
       auto result = oc::detectStepBlock(cloud, options.params,
         have_prior && prior_age <= options.params.prior_max_age ? &prior : nullptr, &lock);

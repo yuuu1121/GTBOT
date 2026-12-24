@@ -1,5 +1,5 @@
 # gtbot_formation/koopman_node.py
-import json, os
+import json, os, time
 from dataclasses import replace
 import numpy as np
 import rclpy
@@ -140,6 +140,7 @@ class KoopmanFormation(Node):
                                          lambda m, k=i: self.on_est(k, m), 10)
         self.pubs = [self.create_publisher(Float64MultiArray, f'/{r}/accel_cmd', 10)
                      for r in ROBOTS]
+        self.budget, self.tk = 1.0 / p('rate'), []   # tk: (틱 시작 시각, 계산 시간)
         self.create_timer(1.0 / p('rate'), self.tick)
 
     def now(self):
@@ -221,6 +222,19 @@ class KoopmanFormation(Node):
         return U
 
     def tick(self):
+        # 틱 계산 시간과 실제 주기를 5초마다 요약한다(목표 주기 대비 밀림 확인용, 제어 동작은 그대로).
+        t0 = time.perf_counter()
+        self._tick()
+        self.tk.append((t0, time.perf_counter() - t0))
+        if t0 - self.tk[0][0] >= 5.0:
+            d = np.array([x[1] for x in self.tk]) * 1e3
+            per = (t0 - self.tk[0][0]) / (len(d) - 1) * 1e3
+            self.get_logger().info(
+                f'틱 {self.phase}: {len(d)}회, 계산 평균 {d.mean():.1f}·최대 {d.max():.1f} ms '
+                f'(목표 {self.budget * 1e3:.0f} ms, 초과 {int((d > self.budget * 1e3).sum())}회), 실제 주기 {per:.1f} ms')
+            self.tk = []
+
+    def _tick(self):
         # 두절/무효 시 발행을 생략한다(zeros 발행 금지) — zeros 발행은 velocity_loop에서
         # a_cmd=0 갱신으로 해석돼 "직전 v_ref 유지"가 되어 로봇이 마지막 속도로 계속
         # 항해한다(범위 이탈 후 재획득 불가의 원인, S6 LiDAR 실측 확인). 침묵하면

@@ -10,6 +10,9 @@ LiDAR 드라이버와 수상선 자체 구동(heading_hold.launch.py: IMU + casc
       lidar_yaw_bias:=0.0             자리 전체를 180° 돌릴 때(기본 π: target1 이 웹 빨간 x축 쪽)
       soft_radius:=0.0                자리 근처 지령 완화를 끌 때(기본 0.5 m: 자리에서 휘청거림 억제, koopman_node 주석)
       solo:=false                     3대 운용. 기본(true)은 실물 1대 시험: 스텝블록 A1 = agent1, agent2·3 은 자리에 선 가상 로봇
+      real_agents:=12                 실물 2대(agent1·2), agent3 은 가상. 실물 번호를 이어 쓰며 지정하면 solo 보다 우선
+      step_yaw_offset_2:=1.5708       agent2 만 스텝블록 yaw 에 더하는 장착 각 [rad]. agent1·3 은 그대로
+      step_meas_max_age:=1.0          검출기 실측이 1 s 넘게 끊기면 예측 위치를 버리고 로봇을 세운다(기본 0 = 끔)
       input_mode:=boxes               반사판 상자 검출로 되돌릴 때. 기본(step)은 /step_block/agent_N/pose_kf (웹의 A1~A3)
       radius:=0.866                   목표 자리 반경(기본 1.5 m). 값을 바꾼 첫 기동에 모델 재적합 약 4분
       perception:=false               지각을 따로 띄운 경우

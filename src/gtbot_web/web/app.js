@@ -586,7 +586,8 @@ $('stop-all').onclick = () => sendCmd({ cmd: 'stop_all' });
 // One regression case: every topic for the chosen seconds into regression_cases/<date>_<scene> on the robot.
 $('rec-start').onclick = () => sendCmd({ cmd: 'record', scene: $('rec-scene').value, seconds: Number($('rec-seconds').value) || 10 });
 
-// Other robots: alive while their /<agent>/imu/data_filtered keeps arriving at this robot.
+// IMU topics, alive while they keep arriving at this robot: its own /imu/slam (no roll/pitch/yaw in it),
+// then the other robots' /<agent>/imu/data_filtered.
 function showAgents(list) {
   const ul = $('agents');
   for (const a of list) {
@@ -600,7 +601,7 @@ function showAgents(list) {
     }
     li.className = a.alive ? 'on' : 'off';
     li.querySelector('span').textContent = a.alive
-      ? `${fmt(a.rate, 0)} Hz · roll ${fmt(a.roll, 1)}° pitch ${fmt(a.pitch, 1)}° yaw ${fmt(a.yaw, 1)}°`
+      ? `${fmt(a.rate, 0)} Hz` + (a.roll === undefined ? '' : ` · roll ${fmt(a.roll, 1)}° pitch ${fmt(a.pitch, 1)}° yaw ${fmt(a.yaw, 1)}°`)
       : (a.age_s === null || a.age_s === undefined ? '수신 없음' : `끊김 (${fmt(a.age_s, 0)}초 전 마지막 수신)`);
   }
 }

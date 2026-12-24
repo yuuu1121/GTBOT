@@ -175,6 +175,11 @@ if(BUILD_TESTING)
   target_include_directories(test_step_block_detect PRIVATE include ${PCL_INCLUDE_DIRS})
   target_link_libraries(test_step_block_detect ${PCL_LIBRARIES})
 
+  ament_add_gtest(test_step_block_scan test/test_step_block_scan.cpp)
+  ament_target_dependencies(test_step_block_scan sensor_msgs)
+  target_include_directories(test_step_block_scan PRIVATE include ${PCL_INCLUDE_DIRS})
+  target_link_libraries(test_step_block_scan ${PCL_LIBRARIES})
+
   if(CMAKE_CUDA_COMPILER)
     ament_add_gtest(test_gpu_frontend test/test_gpu_frontend.cpp)
     target_include_directories(test_gpu_frontend PRIVATE include ${PCL_INCLUDE_DIRS})

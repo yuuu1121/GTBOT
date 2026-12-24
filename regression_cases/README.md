@@ -55,3 +55,7 @@ ros2 run ouster_cluster step_block_bag_eval $C/bag --icp --kf $(cat $C/replay_ar
 ## 이름 없이 찍힌 케이스
 
 웹 버튼으로 이름 없이 찍으면 폴더가 `날짜_시각`으로 생긴다. 분석한 뒤 폴더를 `날짜_moving|static_움직임과 거리_방향` 꼴의 장면 이름으로 바꾸고, 그 폴더 `README.md`에 장면, 분석, 재생 결과, 기대 결과를 적는다.
+
+2026-12-21 전의 케이스는 무늬 없는 옛 테이프라서 에이전트 판정이 1이나 2로 섞여 읽힌다. 노드 재생은 `./node_replay.sh <bag> tape_pitch_split=0.0`으로 한다(검출 수를 보는 평가기는 그대로 둔다).
+
+2026-12-21의 두 에이전트 케이스는 이전 가림 테이프로 찍었다. 그 무늬는 `tape_strip_depth=0.045`에서만 맞게 읽히므로 `replay_args.txt`에 그 값을 넣어 두었고, 노드 재생도 `./node_replay.sh <bag> tape_strip_depth=0.045`로 한다. 2026-12-22부터의 검정 절연테이프는 launch 값(0.15)을 쓴다.

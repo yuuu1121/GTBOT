@@ -92,6 +92,15 @@ struct StepBlockParams
   // behind, the upper block reads 15-20 mm too near and the offset all but vanishes (2026-12-03).
   // Measured at 1.0 m: band 148-177, strip 57-113 square-on and 30-112 at 40 deg.
   double tape_gap_refl_max = 0.0;
+  // Which agent a block is, from the dark strips stuck on its reflective band (stepBlockTapePitch):
+  // bright stretches nearer than this are agent 1's, further apart agent 2's, and one unbroken for
+  // twice this is agent 1 with its strips blurred. 0: not judged.
+  // Measured to 2.1 m; beyond tape_pitch_max_range agent 2's strips may blur too and nothing is judged.
+  double tape_pitch_split = 0.0, tape_pitch_max_range = 3.5;   // range to the block centre
+  // How far a row of the band must fall, and rise again, for that to be a strip: a share of the band beside
+  // it. It goes with the tape the strips are made of (2026-12-22: 0.12-0.35 all read black insulating tape
+  // right at 0.8 m and 1.5 m; the dark tape before it needed 0.04-0.05).
+  double tape_strip_depth = 0.045;
   // Sideways half-size of the region for targets nearer than roi_near_range (0: roi_half at every
   // range). Close up the tape returns are pulled towards the lidar and the tape centroid, which
   // centres the region, is off the block; far away a wide region lets neighbouring objects in.
@@ -115,6 +124,9 @@ struct StepBlockResult
   bool zbase_from_lock = false;
   bool label_from_gap = false;   // facing taken from the matte strip in the reflective band
   int gap_rows = 0;              // lidar rows in which that strip was seen
+  int agent_id = 0;              // 1 or 2 by the strips on the reflective band, 0: not judged
+  int tape_blocks = 0;           // most bright stretches of the band seen in one lidar row
+  double tape_pitch = 0.0;       // [m] sideways spacing of those stretches, 0: no row showed two
   double low_width = 0.0, up_width = 0.0, width_ratio = 0.0;
   Eigen::Vector3d base_center = Eigen::Vector3d::Zero();
   Eigen::Vector2d cl = Eigen::Vector2d::Zero(), cu = Eigen::Vector2d::Zero();
@@ -196,18 +208,20 @@ inline std::array<std::size_t, 2> stepBlockNeighbours(
   return {row + (col + width - 1) % width, row + (col + 1) % width};
 }
 
+inline uint8_t stepBlockEdge(const OrganizedCloud & cloud, std::size_t i, double tau)
+{
+  if (!cloud.valid[i]) {return 0;}
+  for (const auto j : stepBlockNeighbours(cloud, i)) {
+    if (!cloud.valid[j] || std::abs(cloud.range[i] - cloud.range[j]) > tau) {return 1;}
+  }
+  return 0;
+}
+
 inline std::vector<uint8_t> stepBlockEdges(const OrganizedCloud & cloud, double tau)
 {
   std::vector<uint8_t> edges(cloud.valid.size(), 0);
   if (cloud.width <= 0) {return edges;}
-  for (std::size_t i = 0; i < cloud.valid.size(); ++i) {
-    if (!cloud.valid[i]) {continue;}
-    for (const auto j : stepBlockNeighbours(cloud, i)) {
-      if (!cloud.valid[j] || std::abs(cloud.range[i] - cloud.range[j]) > tau) {
-        edges[i] = 1;
-      }
-    }
-  }
+  for (std::size_t i = 0; i < cloud.valid.size(); ++i) {edges[i] = stepBlockEdge(cloud, i, tau);}
   return edges;
 }
 
@@ -593,6 +607,73 @@ inline bool pinStepBlockZbase(
   return true;
 }
 
+// The dark strips stuck on the reflective band, for telling two agents apart (2026-12-21: one strip
+// every 20 deg on agent 1, every 45 deg on agent 2). In each lidar row across the band the strips
+// are found and the sideways distance between neighbouring ones taken: 24-32 mm on agent 1 and
+// 61-65 mm on agent 2, from 0.45 m to 2.1 m. A strip is a dip of the row below the band beside it
+// and a rise as far again, by a small share: where the band is brightest the 14 mm strips of
+// agent 1 dip only 5-10 % (1.55 m and 2.1 m) while those towards its edges dip 40 %, so a deep-dip
+// rule saw every other strip and read agent 2. Fixed reflectivities are no use either: the same
+// band read 15-25 higher half an hour later. Nor is the count of bright stretches, which falls
+// with range. Sideways positions only: the range of the band reads short.
+// Returns the median spacing (0: no row showed two strips); `blocks` is the most stretches seen
+// in one row, `widest` the longest lit span of a row without any strip.
+inline double stepBlockTapePitch(
+  const OrganizedCloud & cloud, const std::vector<std::size_t> & roi, const StepBlockParams & p,
+  const Eigen::Vector2d & centre, int & blocks, double & widest)
+{
+  constexpr double radius = 0.0825;   // base cylinder
+  const double dip = p.tape_strip_depth;
+  const double range = centre.norm(), toward = std::atan2(centre.y(), centre.x());
+  const double column = 2 * M_PI / cloud.width * range;
+  std::map<int, std::vector<std::pair<double, double>>> rows;   // row -> (sideways position, reflectivity)
+  for (const auto i : roi) {
+    if (std::hypot(cloud.x[i], cloud.y[i]) > range + radius) {continue;}
+    const double side = (range - 0.07) *
+      std::sin(std::remainder(std::atan2(cloud.y[i], cloud.x[i]) - toward, 2 * M_PI));
+    if (std::abs(side) <= radius + 0.02) {rows[static_cast<int>(i / cloud.width)].push_back({side, cloud.refl[i]});}
+  }
+  std::vector<double> spacing;
+  blocks = 0; widest = 0.0;
+  for (auto & row : rows) {
+    auto & pts = row.second;
+    if (std::count_if(pts.begin(), pts.end(),
+      [&](const std::pair<double, double> & q) {return q.second >= p.anchor_refl_min;}) < 2) {continue;}
+    std::sort(pts.begin(), pts.end());
+    // Close up a column is 1.3 mm and single returns speckle: each is averaged over 8 mm
+    // (5 mm left false strips on agent 2 at 0.45 m). Beyond 1.3 m a column is wider than that.
+    std::vector<double> v(pts.size());
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+      double sum = 0.0; int n = 0;
+      for (std::size_t j = 0; j < pts.size(); ++j) {
+        if (std::abs(pts[j].first - pts[i].first) <= 0.004) {sum += pts[j].second; ++n;}
+      }
+      v[i] = sum / n;
+    }
+    // The lit part of the row, then its strips: a fall of `dip` from the highest return since the
+    // last strip, followed by a rise of `dip` from the lowest return since that fall.
+    const double top = *std::max_element(v.begin(), v.end());
+    std::size_t a = 0, b = v.size() - 1;
+    while (v[a] < 0.5 * top) {++a;}
+    while (v[b] < 0.5 * top) {--b;}
+    std::vector<double> strips;
+    bool falling = false;
+    double high = v[a], low = 0.0;
+    std::size_t low_at = a;
+    for (std::size_t i = a; i <= b; ++i) {
+      if (!falling) {
+        if (v[i] > high) {high = v[i];} else if (v[i] <= high * (1 - dip)) {low = v[i]; low_at = i; falling = true;}
+      } else if (v[i] < low) {low = v[i]; low_at = i;} else if (v[i] >= low / (1 - dip)) {
+        strips.push_back(pts[low_at].first); high = v[i]; falling = false;
+      }
+    }
+    blocks = std::max(blocks, static_cast<int>(strips.size()) + 1);
+    if (strips.empty()) {widest = std::max(widest, pts[b].first - pts[a].first + column);}
+    for (std::size_t k = 1; k < strips.size(); ++k) {spacing.push_back(strips[k] - strips[k - 1]);}
+  }
+  return spacing.empty() ? 0.0 : stepBlockPercentile(spacing, 0.5);
+}
+
 // One already-tracked target, for detectStepBlocks: where it was last seen, its pose prior (may be
 // null once it has aged out) and its own height lock.
 struct StepBlockTrackRef
@@ -696,7 +777,8 @@ inline StepBlockResult detectStepBlockImpl(
   }
   timing.crop_us = elapsed(start);
   auto stage = Clock::now();
-  const auto edges = stepBlockEdges(cloud, p.edge_tau);
+  // Filled per candidate below, for its ROI points only: nothing reads an edge flag outside a ROI.
+  std::vector<uint8_t> edges(n, 0);
   timing.edge_us = elapsed(stage);
   stage = Clock::now();
   auto seeds = Cloud::Ptr(new Cloud());
@@ -774,6 +856,7 @@ inline StepBlockResult detectStepBlockImpl(
         xy <= candidate.front - p.roi_range_behind ||
         xy >= candidate.front + p.roi_range_depth || cloud.z[i] >= a.z + p.roi_z_cap)
       {continue;}
+      edges[i] = stepBlockEdge(cloud, i, p.edge_tau);
       roi.push_back(i);
       r.roi_idx.push_back(static_cast<int>(i));
       r.roi_edge.push_back(edges[i]);
@@ -1050,6 +1133,17 @@ inline StepBlockResult detectStepBlockImpl(
           r.label_from_gap = true; r.label_from_prior = false; label_ok = true;
         }
       }
+      if (p.tape_pitch_split > 0 && r.cl.norm() <= p.tape_pitch_max_range) {
+        double widest = 0.0;
+        r.tape_pitch = stepBlockTapePitch(cloud, roi, p, r.cl, r.tape_blocks, widest);
+        // Strips wider apart than twice the split belong to neither agent. A band with no strip at
+        // all across 75 mm is agent 1 with its strips blurred out: agent 2 never shows 60 mm without one.
+        if (r.tape_pitch > 0) {
+          r.agent_id = r.tape_pitch < p.tape_pitch_split ? 1 : r.tape_pitch < 2 * p.tape_pitch_split ? 2 : 0;
+        } else if (widest >= 0.075) {   // one row is enough: a row along the top edge of the band mixes in the body
+          r.agent_id = 1;
+        }
+      }
       r.yaw_h = std::remainder(r.yaw + r.k * M_PI_2, 2 * M_PI);
       const bool offset_ok = r.offset <= p.gate_offset_max && (r.label_from_gap || r.offset >= p.gate_offset_min);
       const bool counts_ok = r.lower_count >= static_cast<std::size_t>(std::max(1, p.min_low_pts)) &&
@@ -1070,11 +1164,12 @@ inline StepBlockResult detectStepBlockImpl(
     char diagnostic[512];
     std::snprintf(diagnostic, sizeof(diagnostic),
       "candidate=%d %s low_width=%.4f width_ratio=%.3f step_found=%d rms=%.4f "
-      "zbase=%.6f zbase_span=%.6f zbase_pinned=%d zbase_coarse=%d zbase_from_lock=%d low_count=%zu up_count=%zu up_width=%.6f offset_mm=%.1f margin_deg=%.1f gap_rows=%d",
+      "zbase=%.6f zbase_span=%.6f zbase_pinned=%d zbase_coarse=%d zbase_from_lock=%d low_count=%zu up_count=%zu up_width=%.6f offset_mm=%.1f margin_deg=%.1f gap_rows=%d "
+      "tape_blocks=%d tape_pitch_mm=%.1f agent_id=%d",
       r.candidate_index, r.verdict.c_str(), r.low_width, r.width_ratio,
       static_cast<int>(r.step_found), r.rms, r.zbase, r.zbase_span, r.zbase_pinned,
       r.zbase_coarse, r.zbase_from_lock, r.lower_count, r.upper_count, r.up_width, r.offset * 1000.0, r.margin_deg,
-      r.label_from_gap ? r.gap_rows : 0);
+      r.label_from_gap ? r.gap_rows : 0, r.tape_blocks, r.tape_pitch * 1000.0, r.agent_id);
     if (!candidate_verdicts.empty()) {candidate_verdicts += "; ";}
     candidate_verdicts += diagnostic;
     if (all) {all->push_back(r);}

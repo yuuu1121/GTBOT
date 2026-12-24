@@ -22,7 +22,7 @@ def _nodes(context):
             parameters=[{
                 'input_topic': '/ouster/points',
                 'output_topic': '/ouster/overview',
-                'rate_hz': 5.0,        # the surroundings change slowly; the pose itself goes out at 10 Hz
+                'rate_hz': 2.0,        # the surroundings change slowly; the pose itself goes out at 10 Hz (was 5.0 until 2026-12-23)
                 'col_stride': 4,       # of 2048 columns
                 'row_stride': 2,       # of 128 rings
                 'voxel': 0.20,         # [m] one point per cell

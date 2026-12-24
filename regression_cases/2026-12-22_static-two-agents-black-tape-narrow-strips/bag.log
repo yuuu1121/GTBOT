@@ -1,0 +1,42 @@
+stdin is not a terminal device. Keyboard handling disabled.[INFO] [1797905701.296171350] [rosbag2_recorder]: Press SPACE for pausing/resuming
+[INFO] [1797905701.296194583] [rosbag2_recorder]: Event publisher thread: Started
+[INFO] [1797905701.306998201] [rosbag2_recorder]: Starting recording to '/home/hero/hero_ws/regression_cases/2026-12-22_static-two-agents-black-tape-narrow-strips/bag'
+[INFO] [1797905701.310818925] [rosbag2_recorder]: Subscribed to topic '/rosout'
+[INFO] [1797905701.312038588] [rosbag2_recorder]: Subscribed to topic '/events/write_split'
+[INFO] [1797905701.312219811] [rosbag2_recorder]: Listening for topics...
+[INFO] [1797905701.312260772] [rosbag2_recorder]: Recording...
+[INFO] [1797905701.312250244] [rosbag2_recorder]: Topics discovery started.
+[INFO] [1797905703.815198154] [rosbag2_recorder]: Subscribed to topic '/parameter_events'
+[INFO] [1797905703.829019904] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_3/pose'
+[INFO] [1797905703.833160352] [rosbag2_recorder]: Subscribed to topic '/step_block/level'
+[INFO] [1797905703.839946535] [rosbag2_recorder]: Subscribed to topic '/step_block/upper'
+[INFO] [1797905703.843952770] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_2/pose_icp'
+[INFO] [1797905703.846680715] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_2/pose_kf'
+[INFO] [1797905703.849412117] [rosbag2_recorder]: Subscribed to topic '/step_block/lower'
+[INFO] [1797905703.852109405] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_2/pose'
+[INFO] [1797905703.856635372] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_2/twist_kf'
+[INFO] [1797905703.859451545] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_1/twist_kf'
+[INFO] [1797905703.862453101] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_1/pose_kf'
+[INFO] [1797905703.865348541] [rosbag2_recorder]: Subscribed to topic '/step_block/edges'
+[INFO] [1797905703.868335696] [rosbag2_recorder]: Subscribed to topic '/step_block/twist_kf'
+[INFO] [1797905703.870980983] [rosbag2_recorder]: Subscribed to topic '/step_block/tape'
+[INFO] [1797905703.873870534] [rosbag2_recorder]: Subscribed to topic '/step_block/pose_kf'
+[INFO] [1797905703.876508300] [rosbag2_recorder]: Subscribed to topic '/step_block/pose_icp'
+[INFO] [1797905703.879354618] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_3/pose_kf'
+[INFO] [1797905703.882288812] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_1/pose'
+[INFO] [1797905703.885361155] [rosbag2_recorder]: Subscribed to topic '/step_block/icp_hits'
+[INFO] [1797905703.888193232] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_3/twist_kf'
+[INFO] [1797905703.890830838] [rosbag2_recorder]: Subscribed to topic '/step_block/pose'
+[INFO] [1797905703.893665348] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_3/pose_icp'
+[INFO] [1797905703.902177197] [rosbag2_recorder]: Subscribed to topic '/step_block/markers'
+[INFO] [1797905703.904843124] [rosbag2_recorder]: Subscribed to topic '/step_block/agent_1/pose_icp'
+[INFO] [1797905704.053561162] [rosbag2_recorder]: Subscribed to topic '/ouster/points'
+[INFO] [1797905704.058551243] [rosbag2_recorder]: Subscribed to topic '/ouster/imu'
+[INFO] [1797905704.064043487] [rosbag2_recorder]: Subscribed to topic '/ouster/metadata'
+[INFO] [1797905704.072804626] [rosbag2_recorder]: Subscribed to topic '/ouster/os_driver/transition_event'
+[INFO] [1797905704.083787419] [rosbag2_recorder]: Subscribed to topic '/tf_static'
+[INFO] [1797905707.513156332] [rosbag2_recorder]: Topics discovery stopped.
+[INFO] [1797905707.513493593] [rosbag2_recorder]: Pausing recording.
+[INFO] [1797905707.513752707] [rosbag2_cpp]: Writing remaining messages from cache to the bag. It may take a while
+[INFO] [1797905707.546924101] [rosbag2_recorder]: Recording stopped
+[INFO] [1797905707.549989468] [rosbag2_recorder]: Event publisher thread: Exited
