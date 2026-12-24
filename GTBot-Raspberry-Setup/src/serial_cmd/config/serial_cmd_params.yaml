@@ -1,0 +1,64 @@
+serial_cmd_node:
+  ros__parameters:
+    # ttyUSB 번호가 바뀌어도 유지되는 경로
+    port: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+    baud: 115200
+    eol: lf                        # lf | crlf | cr | none
+    cmd_topic: serial_cmd          # 즉시 실행: 이 토픽(String)으로 받은 텍스트를 바로 전송
+    sched_topic: serial_cmd_sched  # 예약 실행: ScheduledCmd.exec_time 에 전송 (여러 Pi 동시 실행용)
+    ack_topic: serial_cmd_ack      # 예약 실행 결과(CmdAck) 발행
+    rx_topic: serial_rx            # 장치에서 받은 줄을 이 토픽으로 발행
+    robot_id: ""                   # 이 Pi 식별자. 비우면 hostname. targets 지정에 쓰임
+    max_late_sec: 0.5              # exec_time 이 이만큼 이상 지나서 도착하면 드롭 (이내면 경고 후 실행)
+    probe_topic: serial_cmd_probe  # PC 가 Pi 시계차를 재는 왕복 프로브
+    probe_reply_topic: serial_cmd_probe_reply
+
+serial_cmd_broadcast:
+  ros__parameters:
+    sched_topic: serial_cmd_sched
+    ack_topic: serial_cmd_ack
+    lead_time: 1.0                 # 입력 -> 실행까지 여유(초). 유선이면 0.3 정도로 줄여도 됨
+    periodic_cmd: "1001"           # 이 명령을 보내면 resync 자동 시작
+    stop_cmd: "x"                  # 이 명령을 보내면 resync 자동 중지
+    resync_enabled: true
+    resync_period: 10.0            # resync 주기(초)
+    resync_cmds: ["x", "1001"]     # resync 때 순서대로 보낼 명령
+    resync_gap: 1.0                # resync_cmds 사이 간격(초). x 뒤 1초 꺼졌다가 1001 로 다시 켜져 눈으로도 확인됨.
+                                   # 펌웨어가 한 줄씩 느리게 읽으면 0.02 같은 짧은 간격은 x 가 묻힐 수 있음
+    resync_verbose: false          # true 면 resync/blink 때도 ack/판정 상세 출력 (false: PASS 는 한 줄/요약)
+    # blink 모드: STM32 타이머 대신 Pi 시계로 매 깜빡임을 직접 쏨 (blink [주기] 로 시작, x 로 중지)
+    blink_cmd: "100"               # 한 번 깜빡임 명령
+    blink_period: 1.0              # 기본 주기(초)
+    blink_report_every: 10         # 이 횟수마다 판정 요약 한 줄 (FAIL 은 즉시 출력)
+    # seq 모드: 로봇을 순서대로 하나씩, PC 가 스텝마다 "이 시각에 이 로봇" 하고 실행 시각을 찍어 보냄 (seq 로 시작, x 로 중지)
+    #   3대면 한 바퀴(seq_cycle) 를 3등분한 간격으로 r1 -> r2 -> r3 -> r1 ... (3Hz 틱, 로봇마다 1Hz)
+    #   robot_id 는 각 Pi 의 receiver.launch.py robot_id:= 값과 같아야 함. 터미널에서 seq r1:2010 r2:2020 r3:2030 처럼 덮어쓸 수 있음
+    seq_steps: ["r1:2010", "r2:2020", "r3:2030"]
+    seq_cycle: 1.0                 # 한 바퀴(초). 스텝 간격 = seq_cycle / 스텝 수
+    seq_report_every: 30           # 이 스텝 수마다 판정 요약 한 줄 (3대면 10바퀴)
+    # show 모드: 아래 단계를 순서대로 돌고 반복 ("mode 한바퀴초 지속초", mode = seq 순차 | all 모두 같은 시각). show 로 시작, x 로 중지
+    show_phases: ["seq 1.0 6", "seq 0.5 6", "all 1.0 6"]   # 6초 순차(1Hz) -> 6초 두 배 빠르게 -> 6초 모두 동시에 1초 주기
+    # 동시 실행 판정
+    sync_tolerance_ms: 5.0         # Pi 간 실제 실행 시각 편차 허용치(ms). 이내면 PASS
+    ack_wait: 0.5                  # exec_time 뒤 ack 를 이만큼(초) 기다린 뒤 판정
+    probe_topic: serial_cmd_probe
+    probe_reply_topic: serial_cmd_probe_reply
+    probe_count: 8                 # 왕복 프로브 발수 (지연 최소 표본 사용)
+    probe_interval: 0.05
+    probe_settle: 0.3              # 마지막 프로브 뒤 응답 대기(초)
+    # cam 모드: stellarhd_cam 의 노출 시각표에 맞춰 한 번 깜빡임을 셔터 직전에 예약 전송 (cam [every] [lead_ms] 로 시작, x 로 중지)
+    cam_cmd: "2010"                # 한 번 깜빡임 명령 (1000 이하 숫자나 2010)
+    cam_every: 30                  # 기본: 몇 프레임마다 발광할지 (30fps 면 30 = 약 1Hz, 1 = 매 프레임)
+    cam_lead_ms: 15.0              # 셔터 몇 ms 전에 켤지. 발광 33ms 면 15~16.5 가 발광 중앙에 셔터
+    cam_shutter_offset_ms: -1.0    # V4L2 타임스탬프 -> 실제 셔터 순간 보정(ms). camcal 결과를 여기에 적는다 (2026-10-25 측정: 640x480, 1600x1200 모두 -1.0)
+    cam_flash_ms: 33.0             # 한 번 발광 길이(ms). camcal 이 오프셋 계산에 씀
+    cam_bright: 128                # 목표 프레임 최대 밝기가 이 이상이면 "마커 찍힘"
+    cam_report_every: 10           # 이 횟수마다 요약 한 줄 (PASS n/m, 밝음 n/m)
+    cam_sched_max_age: 1.0         # 시각표가 이만큼(초) 안 오면 발광 건너뜀
+    cam_sched_topic: /stellarhd/exposure_sched
+    cam_peak_topic: /stellarhd/frame_peak
+    cam_max_hz: 4.0                # 발광 상한 Hz. cam/camcal 의 every 가 이보다 빠르면 올려서 경고 (마커 회로 보호, STM32 는 6Hz 이상 불가)
+    camcal_every: 8                # camcal 발광 간격(프레임). 8 = 약 3.8Hz
+    camcal_range: [-20.0, 20.0, 5.0]   # camcal 기본 lead 스윕 from, to, step (ms). 9단계 × 2회 = 약 5초
+    camcal_n: 2                    # lead 값마다 발광 횟수
+    camcal_max_sec: 10.0           # 측정 한 번의 최대 길이(초). 넘는 스윕은 시작하지 않음

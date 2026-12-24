@@ -1,0 +1,25 @@
+stellarhd_camera:
+  ros__parameters:
+    device: /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._stellarHD_Leader_DWE-0002-video-index0
+    width: 1600
+    height: 1200
+    fps: 30
+    # V4L2 컨트롤 (OpenCV set 으로 적용, 로그에 적용 여부 True/False 가 찍힘)
+    auto_exposure: 1          # 1 = 수동 노출 (V4L2_EXPOSURE_MANUAL)
+    exposure: 1               # 단위 100us -> 0.1ms
+    brightness: -64
+    contrast: 64
+    gain: 0
+    frame_id: stellarhd_link
+    publish_raw: false        # true 면 /stellarhd/image_raw (bgr8) 도 발행. 1600x1200 은 한 장 5.7MB 라 끊기기 쉬움. compressed 를 쓰세요
+    # 노출 시각표
+    fit_window: 90            # 직선 피팅에 쓰는 최근 프레임 수 (30fps 면 3초)
+    fit_min: 30               # 이 수 이상 모여야 valid
+    max_residual_ms: 4.0      # 피팅 잔차 std 가 이보다 크면 타임스탬프가 튄 것 -> 표본 버리고 다시 모음
+    shutter_offset_ms: 0.0    # V4L2 타임스탬프 -> 실제 셔터 순간 보정(ms). broadcast 의 camcal 로 구함
+    sched_rate: 10.0          # ExposureSchedule 발행 Hz
+    bright_threshold: 128     # FramePeak.bright_count 기준 화소값
+    # 영상 저장 (캡처 스레드가 카메라 MJPG 프레임을 그대로 AVI 로 씀: CPU 거의 안 쓰고 프레임이 안 빠짐)
+    record: false             # true 로 켜면 record_dir 에 stellarhd_YYYYmmdd_HHMMSS.avi 저장.
+                              # 실행 중에도 ros2 param set /stellarhd_camera record true|false 로 켜고 끔
+    record_dir: ~/videos

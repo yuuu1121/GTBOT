@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>stellarhd_cam</name>
+  <version>0.1.0</version>
+  <description>stellarHD USB 카메라 ROS2 퍼블리셔 + 노출 시각표(ExposureSchedule) 발행 (마커 발광 동기용)</description>
+  <maintainer email="kwbnoa1234@gmail.com">hero</maintainer>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <depend>builtin_interfaces</depend>
+  <depend>cv_bridge</depend>
+  <depend>serial_cmd_msgs</depend>
+  <depend>serial_cmd</depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
