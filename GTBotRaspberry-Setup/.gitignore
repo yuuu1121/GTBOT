@@ -1,0 +1,8 @@
+# colcon 빌드 산출물
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
